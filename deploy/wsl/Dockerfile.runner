@@ -1,0 +1,38 @@
+# Disposable, non-root, read-only-rootfs task Runner image.
+# Started by the Sandbox Supervisor with --read-only --user 65532:65532
+# --cap-drop ALL --security-opt no-new-privileges:true and bounded resources.
+#
+# No `# syntax=` directive on purpose: it would require pulling the BuildKit
+# dockerfile frontend from Docker Hub, which is unreachable on many networks.
+# BASE_IMAGE is selectable so a registry mirror can be used for the base.
+ARG BASE_IMAGE=debian:bookworm-slim
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH=amd64
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl wget python3 python3-venv python3-pip netcat-openbsd dnsutils jq unzip git; \
+    for pkg in ffuf sqlmap gobuster whatweb dirb; do \
+      apt-get install -y --no-install-recommends "$pkg" || echo "optional package unavailable: $pkg"; \
+    done; \
+    rm -rf /var/lib/apt/lists/*; \
+    ( python3 -m venv /opt/wafw00f && /opt/wafw00f/bin/pip install --no-cache-dir "wafw00f==2.4.2" ) \
+      || rm -rf /opt/wafw00f; \
+    mkdir -p /opt/wordlists; \
+    printf 'admin\nlogin\napi\nupload\nbackup\nconfig\nwp-admin\nswagger\nactuator\n.env\n' \
+      > /opt/wordlists/web-common.txt; \
+    groupadd -g 65532 -r sisrc || true; \
+    useradd -u 65532 -g 65532 -r -s /usr/sbin/nologin sisrc || true; \
+    mkdir -p /app /tmp /run/sisrc/sandbox; \
+    chmod 1777 /tmp; \
+    chown -R 65532:65532 /app /run/sisrc/sandbox
+
+COPY dist/${TARGETARCH}/sisrc-sandbox /app/sisrc-sandbox
+RUN chmod 0755 /app/sisrc-sandbox
+
+ENV PATH="/opt/wafw00f/bin:${PATH}" HOME=/tmp
+USER 65532:65532
+WORKDIR /tmp
+EXPOSE 8797
+ENTRYPOINT ["/app/sisrc-sandbox", "-mode=runner", "-addr", ":8797"]

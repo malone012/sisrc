@@ -459,10 +459,7 @@ function ProfileSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent
-        centered
-        className="flex flex-col gap-0 p-0 sm:max-w-xl"
-      >
+      <SheetContent centered className="flex flex-col gap-0 p-0 sm:max-w-xl">
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
             {isNew ? "新建模型配置" : `编辑：${profile?.name}`}
@@ -856,7 +853,7 @@ export default function LLMPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="font-semibold text-xl tracking-tight">LLM</h1>
+          <h1 className="font-semibold text-xl tracking-tight">模型设置</h1>
           <p className="text-muted-foreground text-sm">
             全 Agent 共享的格式 / 模型 / 限速配置。点击卡片编辑，星标为当前激活配置。
           </p>

@@ -11,7 +11,6 @@ import {
   Loader2Icon,
   PlusIcon,
   RefreshCwIcon,
-  SearchIcon,
   ShieldCheckIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -63,10 +62,74 @@ import {
   importAssetFindItems,
   listAssetFindJobs,
   listAssetFindTaskOptions,
+  syncAssetFindAssets,
 } from "@/lib/assetfind-api";
 import { cn } from "@/lib/utils";
 
 const kindLabels = { root_domain: "根域名", subdomain: "子域名", ip: "IP", web: "Web" } as const;
+const providerLabels: Record<string, string> = {
+  fofa: "FOFA", quake_360: "Quake", hunter_qax: "Hunter", zoomeye: "ZoomEye",
+  dns: "DNS", http_probe: "HTTP探测",
+  active_ports: "主动·端口", active_endpoints: "主动·接口", active_subdomain: "主动·子域",
+  intel_ct_certspotter: "证书日志", intel_ct_crtsh: "证书透明",
+  intel_search_bing: "必应", intel_search_baidu: "百度", intel_search_360: "360搜索",
+  intel_search_ddg: "DuckDuckGo", intel_rapiddns: "RapidDNS",
+  intel_wayback: "Wayback", intel_otx: "OTX", intel_anubis: "Anubis",
+  intel_dns_mx: "DNS关联", intel_hackertarget: "HackerTarget", intel_crtsh: "证书透明",
+  intel_certspotter: "证书日志", intel_360: "360搜索", intel_bing: "必应",
+  intel_baidu: "百度", intel_ddg: "DuckDuckGo",
+  intel_viewdns: "ViewDNS", intel_urlscan: "urlscan", intel_commoncrawl: "CommonCrawl",
+  intel_github: "GitHub", intel_gitlab: "GitLab", intel_gitee: "Gitee",
+  intel_fofa: "FOFA", intel_quake: "Quake", intel_shodan: "Shodan",
+  intel_hunter: "Hunter", intel_zoomeye: "ZoomEye", intel_censys: "Censys",
+  intel_netlas: "Netlas", intel_passivedns: "被动DNS",
+  intel_appstore: "应用宝",
+  intel_dns_ns: "DNS·NS", intel_dns_cname: "DNS·CNAME", intel_dns_names: "DNS·记录",
+  intel_search_sogou: "搜狗", intel_search_pubwww: "PublicWWW",
+  intel_urlhaus: "URLhaus", intel_dnsdumpster: "DNSdumpster",
+  intel_github_code: "GitHub代码", intel_github_repo: "GitHub仓库", intel_github_gist: "GitHub Gist",
+  intel_zerozero: "0.0.0.0",
+};
+const providerLabel = (id: string) => providerLabels[id] ?? id;
+
+// Category switcher: domain/IP/Web are asset kinds; the rest are source-based
+// groups so the same result can be browsed by evidence type.
+function matchCategory(item: AssetFindItem, cat: string): boolean {
+  if (cat === "all") return true;
+  if (cat === "domain") return item.kind === "root_domain" || item.kind === "subdomain";
+  if (cat === "ip" || cat === "web") return item.kind === cat;
+  const provs = item.providers.join(" ");
+  const ev = JSON.stringify(item.evidence).toLowerCase();
+  switch (cat) {
+    case "dns":
+      return /(^|\s)(dns|intel_dns_|intel_hackertarget|intel_rapiddns|intel_viewdns|intel_dnsdumpster)/.test(provs) ||
+        ev.includes('"type":"dns"');
+    case "cert":
+      return /intel_ct_|intel_certspotter|intel_crtsh/.test(provs) ||
+        ev.includes('"type":"ct"') || ev.includes('"type":"cert');
+    case "mobile":
+      return provs.includes("intel_appstore") || ev.includes('"type":"appstore"') ||
+        ev.includes('"kind":"app"') || ev.includes("移动端");
+    case "mini":
+      return provs.includes("intel_miniprogram") || ev.includes("小程序") || ev.includes("miniprogram");
+    case "search":
+      return provs.includes("intel_search_") || /intel_(bing|baidu|360|ddg|sogou|pubwww)/.test(provs);
+    default:
+      return true;
+  }
+}
+
+const CATEGORY_TABS = [
+  ["all", "全部"],
+  ["domain", "域名"],
+  ["ip", "IP"],
+  ["web", "Web"],
+  ["dns", "DNS"],
+  ["cert", "证书"],
+  ["mobile", "移动端"],
+  ["mini", "小程序"],
+  ["search", "搜索引擎"],
+] as const;
 const statusLabels = {
   queued: "等待运行",
   running: "运行中",
@@ -92,6 +155,32 @@ function activeJob(job?: AssetFindJob) {
   return job?.status === "queued" || job?.status === "running";
 }
 
+function evidenceString(item: AssetFindItem, keys: string[]): string {
+  for (const ev of item.evidence ?? []) {
+    for (const k of keys) {
+      const v = ev?.[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+  }
+  return "";
+}
+
+function itemAPKURL(item: AssetFindItem): string {
+  const direct = evidenceString(item, ["apk_url"]);
+  if (direct) return direct;
+  const text = evidenceString(item, ["evidence"]);
+  const m = text.match(/APK 路径：(https?:\/\/\S+)/);
+  return m ? m[1] : "";
+}
+
+function itemMiniProgramName(item: AssetFindItem): string {
+  return evidenceString(item, ["name"]) || item.value.replace(/^小程序:\s*/, "");
+}
+
+function weixinSearchURL(name: string): string {
+  return `https://weixin.sogou.com/weixin?type=1&query=${encodeURIComponent(name)}`;
+}
+
 function itemObservationSummary(item: AssetFindItem) {
   if (item.kind === "web") return `HTTP ${String(item.http?.status_code ?? "—")}`;
   if (Array.isArray(item.dns?.addresses) && item.dns.addresses.length > 0) return `${item.dns.addresses.length} 个地址`;
@@ -112,13 +201,37 @@ function EvidenceDialog({ item, onClose }: { item: AssetFindItem | null; onClose
         {item && (
           <div className="space-y-4 overflow-y-auto pr-1">
             <div className="flex flex-wrap gap-2">
-              {item.providers.map((provider) => (
-                <Badge key={provider} variant="outline">
-                  {provider}
-                </Badge>
-              ))}
+              {item.providers.map((provider) =>
+                provider === "intel_miniprogram" ? (
+                  <a
+                    key={provider}
+                    href={weixinSearchURL(itemMiniProgramName(item))}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <Badge variant="outline" className="cursor-pointer border-green-500/60 text-green-700 dark:text-green-300">
+                      {providerLabel(provider)} ↗
+                    </Badge>
+                  </a>
+                ) : (
+                  <Badge key={provider} variant="outline">{providerLabel(provider)}</Badge>
+                ),
+              )}
               {item.imported_at && <Badge variant="secondary">已入库 · 资产 ID {item.asset_id}</Badge>}
             </div>
+            {itemAPKURL(item) && (
+              <div className="text-xs">
+                <span className="text-muted-foreground">APK 路径：</span>
+                <a
+                  href={itemAPKURL(item)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="break-all text-blue-600 underline dark:text-blue-400"
+                >
+                  {itemAPKURL(item)}
+                </a>
+              </div>
+            )}
             <div>
               <h3 className="mb-2 font-medium">DNS 证据</h3>
               <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-muted p-3 text-xs">
@@ -145,6 +258,7 @@ function EvidenceDialog({ item, onClose }: { item: AssetFindItem | null; onClose
 }
 
 export default function AssetFindPage() {
+  const [tab, setTab] = React.useState("discover");
   const [providers, setProviders] = React.useState<AssetFindProvider[]>([]);
   const [providerMessage, setProviderMessage] = React.useState("");
   const [jobs, setJobs] = React.useState<AssetFindJob[]>([]);
@@ -155,12 +269,10 @@ export default function AssetFindPage() {
   const [name, setName] = React.useState("");
   const [targets, setTargets] = React.useState("");
   const [kindFilter, setKindFilter] = React.useState("all");
-  const [providerFilter, setProviderFilter] = React.useState("all");
-  const [query, setQuery] = React.useState("");
-  const [importedFilter, setImportedFilter] = React.useState("all");
   const [selectedItems, setSelectedItems] = React.useState<Set<number>>(new Set());
   const [evidenceItem, setEvidenceItem] = React.useState<AssetFindItem | null>(null);
   const [mutating, setMutating] = React.useState(false);
+  const [syncing, setSyncing] = React.useState(false);
   const [taskDialogOpen, setTaskDialogOpen] = React.useState(false);
   const [taskMode, setTaskMode] = React.useState<"new" | "existing">("new");
   const [taskOptions, setTaskOptions] = React.useState<AssetFindTaskOption[]>([]);
@@ -225,18 +337,10 @@ export default function AssetFindPage() {
     return () => window.clearInterval(interval);
   }, [refreshSelected, selectedJobStatus]);
 
-  const filteredItems = React.useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
-    return items.filter((item) => {
-      if (kindFilter !== "all" && item.kind !== kindFilter) return false;
-      if (providerFilter !== "all" && !item.providers.includes(providerFilter)) return false;
-      if (importedFilter === "yes" && !item.imported_at) return false;
-      if (importedFilter === "no" && item.imported_at) return false;
-      if (normalizedQuery && !`${item.value} ${JSON.stringify(item.evidence)}`.toLowerCase().includes(normalizedQuery))
-        return false;
-      return true;
-    });
-  }, [items, kindFilter, providerFilter, query, importedFilter]);
+  const filteredItems = React.useMemo(
+    () => items.filter((item) => matchCategory(item, kindFilter)),
+    [items, kindFilter],
+  );
 
   // 系统已配置并启用的提供商：自动全部调用，不再由用户手动勾选。
   const readyProviders = React.useMemo(
@@ -245,22 +349,20 @@ export default function AssetFindPage() {
   );
 
   const submitJob = async () => {
-    if (!targets.trim()) {
-      toast.error("请输入目标");
-      return;
-    }
-    if (readyProviders.length === 0) {
-      toast.error("尚未配置并启用任何网络空间搜索引擎，请先在系统设置中配置");
+    const inputs = targets.split(/\n|，|,/).map((v) => v.trim()).filter(Boolean);
+    if (inputs.length === 0) {
+      toast.error("请输入域名或名称");
       return;
     }
     setCreating(true);
     try {
       const job = await createAssetFindJob({
         name,
-        targets: targets.split(/\n|，|,/),
+        targets: inputs,
         providers: readyProviders,
+        mode: "quick",
       });
-      toast.success("发现任务已创建并持久化");
+      toast.success("一键发现已启动（情报源 + 主动检测）");
       setSelectedJobID(job.id);
       await loadJobs();
     } catch (error) {
@@ -295,6 +397,27 @@ export default function AssetFindPage() {
       toast.error(`入库失败：${errorMessage(error)}`);
     } finally {
       setMutating(false);
+    }
+  };
+
+  const syncAllToAssets = async () => {
+    if (!selectedJobID) return;
+    setSyncing(true);
+    try {
+      const result = await syncAssetFindAssets(selectedJobID);
+      const byType = Object.entries(result.by_type)
+        .filter(([, count]) => count > 0)
+        .map(([type, count]) => `${type} ${count}`)
+        .join("、");
+      toast.success(
+        `已同步 ${result.synced} 条到资产${byType ? `（${byType}）` : ""}${result.already ? `，${result.already} 条已同步` : ""}${result.skipped ? `，跳过 ${result.skipped} 条` : ""}`,
+      );
+      await refreshSelected();
+      setTab("assets");
+    } catch (error) {
+      toast.error(`同步到资产失败：${errorMessage(error)}`);
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -337,12 +460,18 @@ export default function AssetFindPage() {
   };
 
   const allFilteredSelected = filteredItems.length > 0 && filteredItems.every((item) => selectedItems.has(item.id));
-  const providerFilters = Array.from(new Set(items.flatMap((item) => item.providers))).sort();
+  const kindCounts = Object.fromEntries(
+    CATEGORY_TABS.map(([value]) => [value, items.filter((i) => matchCategory(i, value)).length]),
+  ) as Record<string, number>;
   const progress =
-    selectedJob && selectedJob.total > 0 ? Math.min(100, Math.round((selectedJob.done / selectedJob.total) * 100)) : 0;
+    selectedJob?.status === "completed"
+      ? 100
+      : selectedJob && selectedJob.total > 0
+        ? Math.min(100, Math.round((selectedJob.done / selectedJob.total) * 100))
+        : 0;
 
   return (
-    <Tabs defaultValue="discover" className="gap-0">
+    <Tabs value={tab} onValueChange={setTab} className="gap-0">
       <div className="border-b px-6 pt-4">
         <TabsList variant="line">
           <TabsTrigger value="discover">资产发现</TabsTrigger>
@@ -352,14 +481,15 @@ export default function AssetFindPage() {
       </div>
       <TabsContent value="discover" className="mt-0">
         <div className="space-y-6 p-6">
+
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="flex items-center gap-2 font-semibold text-2xl">
             <Globe2Icon className="size-6" /> 资产发现
           </h1>
           <p className="mt-1 max-w-3xl text-muted-foreground text-sm">
-            使用现有 8 个网络空间提供商进行被动子域名发现，补充 DNS 证据，并只对发现域名执行标准 80/443 HTTP/HTTPS
-            首页探测。不执行端口扫描或子域爆破。
+            输入域名或机构名称，一键执行情报源采集（证书日志 / DNS / 搜索引擎 / 开放源）与三阶段主动检测
+            （子域枚举 → 端口扫描 → 接口扫描），结果合并展示、统一入库。
           </p>
         </div>
         <Button variant="outline" onClick={() => void initialize()} disabled={loading}>
@@ -371,7 +501,7 @@ export default function AssetFindPage() {
         <CardHeader>
           <CardTitle>新建发现</CardTitle>
           <CardDescription>
-            每行一个根域名，最多 10 个。提供商未配置时任务仍可持久化，但不会伪造查询结果。
+            每行一个域名或机构名称。名称将通过 LLM 线索补充候选域名；情报源按默认勾选采集。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -394,61 +524,29 @@ export default function AssetFindPage() {
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="assetfind-targets">目标根域名</Label>
+              <Label htmlFor="assetfind-targets">域名或名称（每行一个）</Label>
               <Textarea
                 id="assetfind-targets"
                 value={targets}
                 onChange={(event) => setTargets(event.target.value)}
-                placeholder={"example.com\nexample.org"}
+                placeholder={"example.com\n某某科技"}
                 rows={3}
               />
             </div>
           </div>
-          <Button onClick={() => void submitJob()} disabled={creating || !targets.trim() || readyProviders.length === 0}>
-            {creating ? <Loader2Icon className="animate-spin" /> : <PlusIcon />} 开始被动发现
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => void submitJob()} disabled={creating || !targets.trim()}>
+              {creating ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
+              一键发现
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              情报源（证书日志 / DNS / 搜索引擎 / 开放源）+ 主动检测（子域 / 端口 / 接口）
+            </span>
+          </div>
         </CardContent>
       </Card>
 
-      <div className="grid gap-6 xl:grid-cols-[320px_1fr]">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>发现任务</CardTitle>
-            <CardDescription>进度与结果均保存在 PostgreSQL</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {jobs.length === 0 ? (
-              <p className="py-8 text-center text-muted-foreground text-sm">尚无发现任务</p>
-            ) : (
-              <div className="space-y-2">
-                {jobs.map((job) => (
-                  <button
-                    type="button"
-                    key={job.id}
-                    onClick={() => setSelectedJobID(job.id)}
-                    className={cn(
-                      "w-full rounded-lg border p-3 text-left transition-colors hover:bg-muted/50",
-                      selectedJobID === job.id && "border-primary bg-primary/5",
-                    )}
-                  >
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="truncate font-medium text-sm">{job.name}</span>
-                      <Badge variant="outline">{statusLabels[job.status]}</Badge>
-                    </span>
-                    <span className="mt-1 block truncate text-muted-foreground text-xs">{job.targets.join("、")}</span>
-                    <span className="mt-2 flex justify-between text-muted-foreground text-xs">
-                      <span>{job.item_count} 条结果</span>
-                      <span>
-                        {job.done}/{job.total}
-                      </span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
+      <div className="grid gap-6">
         <Card className="min-w-0">
           <CardHeader>
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -457,7 +555,7 @@ export default function AssetFindPage() {
                 <CardDescription>
                   {selectedJob
                     ? `${phaseLabels[selectedJob.phase] ?? selectedJob.phase} · ${selectedJob.item_count} 条去重结果`
-                    : "选择左侧任务"}
+                    : "创建任务后查看进度与结果"}
                 </CardDescription>
               </div>
               {selectedJob && (
@@ -505,52 +603,22 @@ export default function AssetFindPage() {
                   )}
                 </div>
 
-                <div className="grid gap-2 md:grid-cols-2 2xl:grid-cols-4">
-                  <Select value={kindFilter} onValueChange={setKindFilter}>
-                    <SelectTrigger aria-label="结果类型">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">全部类型</SelectItem>
-                      {Object.entries(kindLabels).map(([value, label]) => (
-                        <SelectItem key={value} value={value}>
-                          {label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Select value={providerFilter} onValueChange={setProviderFilter}>
-                    <SelectTrigger aria-label="来源筛选">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">全部来源</SelectItem>
-                      {providerFilters.map((provider) => (
-                        <SelectItem key={provider} value={provider}>
-                          {provider}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Select value={importedFilter} onValueChange={setImportedFilter}>
-                    <SelectTrigger aria-label="入库状态">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">全部入库状态</SelectItem>
-                      <SelectItem value="no">未入库</SelectItem>
-                      <SelectItem value="yes">已入库</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <div className="relative">
-                    <SearchIcon className="absolute top-2.5 left-2.5 size-4 text-muted-foreground" />
-                    <Input
-                      className="pl-8"
-                      value={query}
-                      onChange={(event) => setQuery(event.target.value)}
-                      placeholder="筛选结果或证据"
-                    />
-                  </div>
+                <div className="flex flex-wrap items-center gap-1 rounded-lg border p-1">
+                  {CATEGORY_TABS.map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => setKindFilter(value)}
+                      className={cn(
+                        "rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
+                        kindFilter === value
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
+                    >
+                      {label} {kindCounts[value]}
+                    </button>
+                  ))}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -561,6 +629,15 @@ export default function AssetFindPage() {
                     disabled={mutating || selectedItems.size === 0}
                   >
                     <DatabaseIcon /> 选择入库（{selectedItems.size}）
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void syncAllToAssets()}
+                    disabled={syncing || !selectedJob}
+                  >
+                    {syncing ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+                    同步全部到资产
                   </Button>
                   <Button size="sm" onClick={openTaskDialog} disabled={mutating || selectedItems.size === 0}>
                     <ShieldCheckIcon /> 授权后创建/加入测试任务
@@ -614,11 +691,72 @@ export default function AssetFindPage() {
                                 />
                               </TableCell>
                               <TableCell>
-                                <Badge variant="outline">{kindLabels[item.kind]}</Badge>
+                                <div className="flex flex-wrap gap-1">
+                                  <Badge variant="outline">{kindLabels[item.kind]}</Badge>
+                                </div>
                               </TableCell>
-                              <TableCell className="max-w-80 break-all font-mono text-xs">{item.value}</TableCell>
-                              <TableCell className="max-w-40">
-                                <span className="line-clamp-2 text-xs">{item.providers.join("、") || "输入目标"}</span>
+                              <TableCell className="max-w-md break-all font-mono text-xs">
+                                <div>{item.value}</div>
+                                {itemAPKURL(item) && (
+                                  <a
+                                    href={itemAPKURL(item)}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={itemAPKURL(item)}
+                                    className="mt-1 block truncate text-[11px] text-blue-600 underline decoration-dotted hover:text-blue-800 dark:text-blue-400"
+                                  >
+                                    APK: {itemAPKURL(item)}
+                                  </a>
+                                )}
+                                {item.providers.includes("intel_miniprogram") && (
+                                  <a
+                                    href={weixinSearchURL(itemMiniProgramName(item))}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={`在微信搜一搜中查找「${itemMiniProgramName(item)}」`}
+                                    className="mt-1 block text-[11px] text-blue-600 underline decoration-dotted hover:text-blue-800 dark:text-blue-400"
+                                  >
+                                    点击微信搜一搜打开小程序
+                                  </a>
+                                )}
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex flex-wrap gap-1">
+                                  {item.providers.length > 0 ? (
+                                    item.providers.map((p) =>
+                                      p === "intel_miniprogram" ? (
+                                        <a
+                                          key={p}
+                                          href={weixinSearchURL(itemMiniProgramName(item))}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          title={`点击进入微信搜一搜：${itemMiniProgramName(item)}`}
+                                        >
+                                          <Badge
+                                            variant="outline"
+                                            className="cursor-pointer border-green-500/60 bg-green-500/10 text-xs whitespace-nowrap text-green-700 hover:bg-green-500/20 dark:text-green-300"
+                                          >
+                                            {providerLabel(p)} ↗
+                                          </Badge>
+                                        </a>
+                                      ) : (
+                                        <Badge
+                                          key={p}
+                                          variant={p.startsWith("active_") ? "default" : "outline"}
+                                          className={cn(
+                                            "text-xs whitespace-nowrap",
+                                            p.startsWith("intel_appstore") && "border-blue-500 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+                                            p.startsWith("intel_") && !p.startsWith("intel_appstore") && "border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                                          )}
+                                        >
+                                          {providerLabel(p)}
+                                        </Badge>
+                                      ),
+                                    )
+                                  ) : (
+                                    <span className="text-xs text-muted-foreground">输入目标</span>
+                                  )}
+                                </div>
                               </TableCell>
                               <TableCell className="text-xs">{itemObservationSummary(item)}</TableCell>
                               <TableCell>
@@ -651,7 +789,7 @@ export default function AssetFindPage() {
                 </p>
               </>
             ) : (
-              <p className="py-16 text-center text-muted-foreground">创建或选择一个发现任务后查看进度、结果和证据。</p>
+              <p className="py-16 text-center text-muted-foreground">创建任务后查看进度、结果和证据。</p>
             )}
           </CardContent>
         </Card>

@@ -1,0 +1,26 @@
+# 运行期数据、密钥与构建产物不入库
+/data/
+/dist/
+/jwt.key
+/bin/config.json
+/bin/jwt.key
+/bin/sisrc
+/bin/sisrc.exe
+/bin/sisrc-*
+/bin/skills/
+/deploy/wsl/.env
+/deploy/wsl/.env.local
+/deploy/wsl/certs/
+/deploy/wsl/secrets/
+/deploy/wsl/certs-backup-*/
+/tools/tmpcheck/
+
+# 前端依赖与构建输出
+/web/node_modules/
+/web/.next/
+/web/.next.old.*/
+/web/out/
+/web/out.old.*/
+/web/out.prev.*/
+/web/tsconfig.tsbuildinfo
+/internal/server/webui/dist/

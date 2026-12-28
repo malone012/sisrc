@@ -152,14 +152,17 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		TaskID: taskID, ExplorationID: explorationID(ts),
 		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: m.proxyCACert,
 	})
+	containerCtx, closeContainerSandbox := WithContainerSandboxRun(ctx, taskID, 0)
+	ctx = containerCtx
+	defer closeContainerSandbox()
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	sysBody := mainAgentSystem(ctx, goal, m.workDir, mainDir)
+	sysBody := mainAgentSystem(ctx, goal, m.workDir, mainDir) + recordingProxyRule(runProxyAddr, m.proxyCACert)
 	if networkRestricted {
-		sysBody += "\n\n【红队专项对话约束】可使用完整工具链，但只能针对已确认的任务资产执行操作；不得把 CDN/WAF/共享入口 IP 当作独立目标，也不得绕过任务出口、拦截规则或 WAF 暂停状态。"
+		sysBody += "\n\n【红队专项对话约束】可使用完整工具链，但只能针对已确认的任务资产执行操作；不得把 CDN/WAF/共享入口 IP 当作独立目标，也不得绕过任务出口、拦截规则或 WAF 暂停状态。WAF 绕过载荷与手法一律须经人工审批；未获批准或审批被拒绝时必须停止，不得改用其他写法继续尝试。"
 	}
 	system, boundary := deferredSystem(sysBody, def)
 	opts := agentcore.Options{

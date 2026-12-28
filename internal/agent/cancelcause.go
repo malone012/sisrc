@@ -32,7 +32,7 @@ var (
 	AbortPausedByOrchestrator = cause("paused_by_orchestrator", "编排 Agent 暂停了任务",
 		"编排 Agent 调用了 pause_task 工具暂停本任务。本次 Planner/Worker 运行被主动取消；运行中的意图会退回 frontier(open)，恢复后重新执行")
 	AbortWAFBlocked = cause("waf_blocked", "目标的 WAF 或访问频率控制已拦截测试",
-		"任务检测到目标 WAF、挑战页或访问频率控制信号，已自动暂停以避免继续触发防护。系统不会自动规避拦截或重试；请由操作员核对授权、测试窗口和节奏后手动恢复")
+		"任务检测到目标 WAF、挑战页或访问频率控制信号，已自动暂停以避免继续触发防护。绕过 WAF 的操作一律改为人工审批：须操作员批准后才会执行，未批准即拒绝，不会自动规避或重试；请由操作员核对授权、测试窗口和节奏后手动恢复")
 	AbortLLMUnavailable = cause("llm_unavailable", "LLM 异常导致任务暂停",
 		"任务的 LLM 调用在既有重试后仍超时，或已无可用额度，因此已暂停。已获得的测试成果和对话记录会保留；检查服务或补充额度后可继续任务")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",
@@ -50,7 +50,7 @@ var (
 	AbortWorkPausedByUser = cause("work_paused_by_user", "用户暂停了这条 Worker 意图",
 		"用户暂停了正在运行的 Worker。本次调用被取消，意图转为 paused；已经登记的意图、事实、漏洞和活动记录全部保留，恢复后从头重新执行")
 	AbortWorkWAFBlocked = cause("work_waf_blocked", "目标防护已阻断这条 Worker 意图",
-		"已确认目标的 WAF、挑战页或访问频率控制阻断了当前 Worker。该意图已暂停并保留已获取成果；同任务的其他独立资产可以继续执行")
+		"已确认目标的 WAF、挑战页或访问频率控制阻断了当前 Worker。该意图已暂停并保留已获取成果；同任务的其他独立资产可以继续执行。绕过 WAF 的操作须经人工审批，未批准即拒绝")
 	AbortWorkCancelledByUser = cause("work_cancelled_by_user", "用户删除了这条 Worker 意图",
 		"用户删除了正在运行的 Worker。本次调用被取消；Worker 退出写入区后，服务端按用户选择的删除模式处理该意图——假删除仅标记为已删除并保留全部产出，真删除会级联移除该意图及仅由它支撑的下游节点")
 	AbortWorkFinished = cause("work_finished", "Worker 已正常结束并释放 context",
@@ -64,7 +64,7 @@ var (
 	AbortChatPausedWithTask = cause("chat_paused_with_task", "任务暂停并中止了主 Agent 对话",
 		"用户暂停任务时，正在运行的主 Agent 对话也被同步取消。已经产生的活动记录会保留；恢复任务后不会自动重放本轮消息")
 	AbortChatWAFBlocked = cause("chat_waf_blocked", "任务因 WAF 拦截而暂停",
-		"任务检测到目标 WAF、挑战页或访问频率控制信号，已暂停并同步中止当前主 Agent 对话。请由操作员核对授权、测试窗口和节奏后手动恢复")
+		"任务检测到目标 WAF、挑战页或访问频率控制信号，已暂停并同步中止当前主 Agent 对话。绕过 WAF 的操作须经人工审批，未批准即拒绝；请由操作员核对授权、测试窗口和节奏后手动恢复")
 	AbortChatLLMUnavailable = cause("chat_llm_unavailable", "任务因 LLM 异常暂停",
 		"任务的 LLM 调用无法继续，当前主 Agent 对话已随任务暂停而中止。检查服务或补充额度后可继续任务")
 	AbortChatTurnFinished = cause("chat_turn_finished", "本轮对话已正常结束并释放 context",

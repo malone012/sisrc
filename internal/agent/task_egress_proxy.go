@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -21,12 +22,30 @@ import (
 	"time"
 
 	"github.com/dukeimp/sisrc/internal/db"
+	"github.com/dukeimp/sisrc/internal/honeypot"
+	"github.com/dukeimp/sisrc/internal/honeypotrules"
+	"github.com/dukeimp/sisrc/internal/sandbox"
 )
 
 const (
 	maxTaskEgressDenialRecords = 100
 	wafNoiseRequestInterval    = time.Second
 )
+
+// HoneypotSignalReport is a fixed, bounded target-side honeypot clue reported
+// from the task-scoped egress gate to the control plane for disposition.
+type HoneypotSignalReport struct {
+	TaskID     int64
+	IntentID   int64
+	TargetURL  string
+	Signal     string
+	Confidence string
+	RuleID     string
+	Evidence   map[string]any
+}
+
+// HoneypotSignalCallback persists and disposes a honeypot clue in one transaction.
+type HoneypotSignalCallback func(context.Context, HoneypotSignalReport) error
 
 type taskEgressProxy struct {
 	listener           net.Listener
@@ -50,6 +69,12 @@ type taskEgressProxy struct {
 	wafNoiseNext       time.Time
 	wafNoiseNow        func() time.Time
 	wafNoiseWait       func(context.Context, time.Duration) error
+	// Sandbox isolation & target-side honeypot avoidance (ARTEX-Pro parity).
+	taskID           int64
+	intentID         int64
+	honeypotRuleGate bool
+	honeypotDetect   bool
+	onHoneypotSignal HoneypotSignalCallback
 }
 
 // approvedTaskService binds one manually approved service to its optional
@@ -74,32 +99,55 @@ func taskScopedEgressForRun(ctx context.Context, upstream string, assets *db.Ass
 	if assets == nil {
 		return nil, false, errors.New("task asset authorization store is unavailable")
 	}
+	policy, isolationEnabled, policyErr := assets.TaskSandboxPolicy(taskID)
+	if policyErr != nil {
+		return nil, false, fmt.Errorf("check task sandbox policy: %w", policyErr)
+	}
 	selected, err := assets.HasTaskCyberspaceSearchSelection(ctx, taskID)
 	if err != nil {
 		return nil, false, fmt.Errorf("check red-team task selection: %w", err)
 	}
-	if !selected {
+	enforceAuthorization := false
+	if selected {
+		authorized, err := assets.HasTaskCyberspaceAuthorization(ctx, taskID)
+		if err != nil {
+			return nil, false, fmt.Errorf("check confirmed task authorization: %w", err)
+		}
+		if !authorized {
+			return nil, false, errors.New("red-team task has no confirmed authorization scope")
+		}
+		enforceAuthorization = true
+	} else if !isolationEnabled || !policy.HoneypotAvoidance {
+		// Ordinary tasks only get the task-scoped egress gate when sandbox
+		// isolation and target-side honeypot avoidance are enabled.
 		return nil, false, nil
 	}
-	authorized, err := assets.HasTaskCyberspaceAuthorization(ctx, taskID)
-	if err != nil {
-		return nil, false, fmt.Errorf("check confirmed task authorization: %w", err)
+	// When the Docker egress container is active, route all task traffic through
+	// that controlled boundary instead of the host recording proxy.
+	if up := sandboxEgressUpstreamURL(); up != "" {
+		upstream = up
 	}
-	if !authorized {
-		return nil, false, errors.New("red-team task has no confirmed authorization scope")
-	}
-	proxy, err := newTaskScopedEgressProxy(ctx, upstream, assets, taskID, intent)
+	proxy, err := newTaskScopedEgressProxy(ctx, upstream, assets, taskID, intent, enforceAuthorization)
 	if err != nil {
 		return nil, false, fmt.Errorf("start task-scoped network gate: %w", err)
 	}
 	return proxy, true, nil
 }
 
-func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.AssetStore, taskID int64, intent *db.Node) (*taskEgressProxy, error) {
+func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.AssetStore, taskID int64, intent *db.Node, enforceAuthorization bool) (*taskEgressProxy, error) {
 	if assets == nil || taskID <= 0 {
 		return nil, errors.New("task authorization context is unavailable")
 	}
+	policy, isolationEnabled, policyErr := assets.TaskSandboxPolicy(taskID)
+	if policyErr != nil {
+		return nil, fmt.Errorf("load task sandbox policy: %w", policyErr)
+	}
+	ruleGate := isolationEnabled
+	detectHoneypot := isolationEnabled && policy.HoneypotAvoidance
 	services, restrictServices := taskServiceAllowlist(intent)
+	if !enforceAuthorization {
+		services, restrictServices = nil, false
+	}
 	allow := func(ctx context.Context, host string, port int, scheme string) error {
 		connectAddress := ""
 		if restrictServices {
@@ -109,18 +157,23 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 			}
 			connectAddress = service.ConnectAddress
 		}
-		authorized, reason, err := assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, host)
-		if err != nil {
-			return errors.New("task authorization could not be checked")
-		}
-		if !authorized && connectAddress != "" {
-			authorized, reason, err = assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, connectAddress)
+		authorized := true
+		if enforceAuthorization {
+			var reason string
+			var err error
+			authorized, reason, err = assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, host)
 			if err != nil {
-				return errors.New("service connection address authorization could not be checked")
+				return errors.New("task authorization could not be checked")
 			}
-		}
-		if !authorized {
-			return errors.New(reason)
+			if !authorized && connectAddress != "" {
+				authorized, reason, err = assets.TaskCyberspaceExecutionTargetMatch(ctx, taskID, connectAddress)
+				if err != nil {
+					return errors.New("service connection address authorization could not be checked")
+				}
+			}
+			if !authorized {
+				return errors.New(reason)
+			}
 		}
 		globalBlock, err := assets.ListAssetInterceptRules()
 		if err != nil {
@@ -145,9 +198,35 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 		if decision := db.EvaluateAssetGate(blockRules, taskAllow, domains, ips, serviceURLs); !decision.Allowed {
 			return errors.New(decision.Reason)
 		}
+		if ruleGate && !authorized {
+			// ARTEX-Pro parity: embedded precise rules and reserved destinations
+			// only gate third-party (target-induced) requests, never the task's
+			// explicitly authorized scope. Exact honeypot-avoided endpoints are
+			// already enforced above through task_intercept_rules.
+			if rule, ok := honeypotrules.MatchHost(host); ok {
+				_ = assets.InsertTaskSecurityEvent(db.TaskSecurityEvent{
+					TaskID: strconv.FormatInt(taskID, 10), Category: "honeypot_rule_block",
+					Severity: "info", Detail: "命中蜜罐精确规避规则 " + rule.ID + "：" + rule.Reason, Source: "task-egress",
+				})
+				return fmt.Errorf("【SISRC 平台管控·非目标防御】命中蜜罐精确规避规则 %s：%s", rule.ID, rule.Reason)
+			}
+			if honeypot.IsPrivateOrReservedAddress(host) {
+				_ = assets.InsertTaskSecurityEvent(db.TaskSecurityEvent{
+					TaskID: strconv.FormatInt(taskID, 10), Category: "reserved_address_block",
+					Severity: "info", Detail: "目标诱导访问非公网地址已被拦截：" + host, Source: "task-egress",
+				})
+				return errors.New("【SISRC 平台管控·非目标防御】目标诱导访问非公网地址已被拦截")
+			}
+		}
 		return nil
 	}
 	onDenied := func(_ context.Context, host string, port int, scheme string, denial error) error {
+		if !enforceAuthorization {
+			// Ordinary isolated tasks record honeypot/rule denials in
+			// sandbox_honeypot_events and task_security_events, not in the
+			// red-team cyberspace candidate view.
+			return nil
+		}
 		host = normalizeServiceHost(host)
 		if host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https") {
 			return nil
@@ -164,7 +243,18 @@ func newTaskScopedEgressProxy(ctx context.Context, upstream string, assets *db.A
 		}
 		return nil
 	}
-	return startTaskEgressProxy(ctx, upstream, allow, onDenied, services, restrictServices)
+	proxy, err := startTaskEgressProxy(ctx, upstream, allow, onDenied, services, restrictServices)
+	if err != nil {
+		return nil, err
+	}
+	proxy.taskID = taskID
+	if intent != nil {
+		proxy.intentID = intent.ID
+	}
+	proxy.honeypotRuleGate = ruleGate
+	proxy.honeypotDetect = detectHoneypot
+	proxy.onHoneypotSignal = sandboxHoneypotReporter()
+	return proxy, nil
 }
 
 func taskServiceAllowlist(intent *db.Node) (map[string]approvedTaskService, bool) {
@@ -332,7 +422,13 @@ func startTaskEgressProxy(parent context.Context, upstream string, allow func(co
 		}
 		proxyURL = parsed
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listenAddr := "127.0.0.1:0"
+	if containerSandboxReady() {
+		// Container-isolated tasks reach this per-run gate from the Docker task
+		// network via the bridge gateway; host tools keep using 127.0.0.1.
+		listenAddr = "0.0.0.0:0"
+	}
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("start task egress proxy: %w", err)
 	}
@@ -364,6 +460,9 @@ func startTaskEgressProxy(parent context.Context, upstream string, allow func(co
 func (p *taskEgressProxy) URL() string {
 	if p == nil || p.listener == nil {
 		return ""
+	}
+	if tcp, ok := p.listener.Addr().(*net.TCPAddr); ok && (tcp.IP == nil || tcp.IP.IsUnspecified()) {
+		return "http://127.0.0.1:" + strconv.Itoa(tcp.Port)
 	}
 	return "http://" + p.listener.Addr().String()
 }
@@ -452,11 +551,79 @@ func (p *taskEgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer response.Body.Close()
+	if p.honeypotDetect {
+		if blocked := p.inspectHoneypotResponse(w, r, response); blocked {
+			return
+		}
+	}
 	copyProxyHeaders(w.Header(), response.Header)
 	w.WriteHeader(response.StatusCode)
 	if _, err := io.Copy(w, response.Body); err != nil {
 		return
 	}
+}
+
+// inspectHoneypotResponse performs bounded, read-only inspection of an HTTP
+// response at the task egress boundary. It never deserializes or executes
+// response content. High-confidence fixed clues isolate the exact endpoint;
+// medium/low clues only create a pending review record.
+func (p *taskEgressProxy) inspectHoneypotResponse(w http.ResponseWriter, r *http.Request, response *http.Response) bool {
+	bodyPrefix, readErr := io.ReadAll(io.LimitReader(response.Body, honeypot.HoneypotBodyScanLimit+1))
+	if readErr != nil {
+		log.Printf("[sandbox-egress] task %d honeypot response sampling failed: %v", p.taskID, readErr)
+	}
+	signals := honeypot.DetectHTTPHoneypotSignalsForURL(r.URL.String(), response.Header, bodyPrefix)
+	if len(signals) > 0 {
+		sig := signals[0]
+		ruleID := ""
+		if rule, ok := honeypotrules.MatchURL(r.URL.String()); ok {
+			ruleID = rule.ID
+		}
+		evidence := honeypot.BoundedHoneypotEvidence(response.StatusCode, response.Header, bodyPrefix)
+		evidence.BodyTruncated = evidence.BodyTruncated || readErr != nil
+		var redirects []honeypot.HoneypotRedirectDestination
+		if sig.Signal == "interaction_trap" {
+			redirects = honeypot.PublicCollectionRedirectDestinations(r.URL.String(), response.Header.Values("Location"))
+		}
+		preview := string(evidence.Body)
+		if len(preview) > 512 {
+			preview = preview[:512]
+		}
+		ev := map[string]any{
+			"status":            evidence.Status,
+			"headers_truncated": evidence.HeadersTruncated,
+			"body_truncated":    evidence.BodyTruncated,
+			"body_preview":      preview,
+		}
+		if len(redirects) > 0 {
+			ev["redirect_destinations"] = redirects
+		}
+		if cb := p.onHoneypotSignal; cb != nil {
+			reportCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			reportErr := cb(reportCtx, HoneypotSignalReport{
+				TaskID: p.taskID, IntentID: p.intentID, TargetURL: r.URL.String(),
+				Signal: sig.Signal, Confidence: sig.Confidence, RuleID: ruleID, Evidence: ev,
+			})
+			cancel()
+			if reportErr != nil {
+				log.Printf("[sandbox-egress] task %d honeypot report failed: %v", p.taskID, reportErr)
+			}
+			if sig.Confidence == sandbox.ConfidenceHigh {
+				if reportErr == nil {
+					w.Header().Set(honeypotrules.ProxyRuleBlockingHeader, "isolated")
+					http.Error(w, "target asset isolated by anti-honeypot", http.StatusUnavailableForLegalReasons)
+					return true
+				}
+				// Fail closed on high-confidence clues so the caller cannot keep
+				// interacting with a likely honeypot while persistence retries.
+				w.Header().Set(honeypotrules.ProxyRuleBlockingHeader, "isolated")
+				http.Error(w, "target asset isolated by anti-honeypot", http.StatusServiceUnavailable)
+				return true
+			}
+		}
+	}
+	response.Body = io.NopCloser(io.MultiReader(bytes.NewReader(bodyPrefix), response.Body))
+	return false
 }
 
 func (p *taskEgressProxy) serveConnect(w http.ResponseWriter, r *http.Request) {

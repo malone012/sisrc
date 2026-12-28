@@ -1,0 +1,192 @@
+# SISRC WSL/Docker sandbox isolation stack (ARTEX-Pro v0.3.21 container layout).
+#
+# Layout:
+#   - sisrc               control plane (non-root 65532, read-only rootfs, caps dropped)
+#   - sandbox-egress      audited egress gateway (also attached to the task network)
+#   - sandbox-supervisor  mTLS Supervisor that spawns one disposable Runner container
+#                         per isolated agent run on `sisrc_task_pool`
+#   - sisrc-runner-*      disposable Runner containers created/removed by the Supervisor
+#
+# The control-plane data directory is bind-mounted at the SAME absolute path into
+# the control plane, the Supervisor and every Runner, so task workspaces/evidence
+# paths need no translation. PostgreSQL stays on the WSL host and is reached
+# through the sisrc_control bridge gateway (172.30.0.1); see start.sh for the
+# idempotent listen/pg_hba adjustment.
+services:
+  sisrc:
+    build: &sisrc_build
+      context: ../..
+      dockerfile: deploy/wsl/Dockerfile.sandbox
+      args:
+        BASE_IMAGE: ${SISRC_BASE_IMAGE:-debian:bookworm-slim}
+        TARGETARCH: ${TARGETARCH:-amd64}
+    image: ${SISRC_IMAGE:-sisrc:local}
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=128m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      SISRC_PG_DSN: postgres://${SISRC_PG_USER:-sisrc}:${SISRC_PG_PASSWORD:?请设置 SISRC_PG_PASSWORD}@172.30.0.1:5432/${SISRC_PG_DB:-sisrc}?sslmode=disable
+      SISRC_SKILL_DIR: /app/skills
+      SISRC_SANDBOX_TASK_GATEWAY: "172.28.0.3"
+      HOME: /tmp
+    command:
+      - "-addr"
+      - ":8787"
+      - "-proxy"
+      - "127.0.0.1:8788"
+      - "-data"
+      - "${SISRC_SANDBOX_WORKSPACE_ROOT:?请设置 SISRC_SANDBOX_WORKSPACE_ROOT}"
+      - "-sandbox-egress-policy-token-file"
+      - "/run/sisrc/secrets/policy.token"
+      - "-sandbox-supervisor-url"
+      - "https://sandbox-supervisor:8791"
+      - "-sandbox-supervisor-tls-cert"
+      - "/run/sisrc/certs/control-plane-client.crt"
+      - "-sandbox-supervisor-tls-key"
+      - "/run/sisrc/certs/control-plane-client.key"
+      - "-sandbox-supervisor-tls-ca"
+      - "/run/sisrc/certs/supervisor-client-ca.crt"
+    ports:
+      - "${SISRC_HTTP_PORT:-8787}:8787"
+    volumes:
+      - ${SISRC_SANDBOX_WORKSPACE_ROOT:?请设置 SISRC_SANDBOX_WORKSPACE_ROOT}:${SISRC_SANDBOX_WORKSPACE_ROOT}:rw
+      - ${SISRC_SANDBOX_SKILLS_SOURCE:?请设置 SISRC_SANDBOX_SKILLS_SOURCE}:/app/skills:rw
+      - ${SISRC_JWT_KEY:?请设置 SISRC_JWT_KEY}:/app/jwt.key:ro
+      - ${SISRC_SANDBOX_HOST_DIR:?请设置 SISRC_SANDBOX_HOST_DIR}/certs:/run/sisrc/certs:ro
+      - ${SISRC_SANDBOX_HOST_DIR:?请设置 SISRC_SANDBOX_HOST_DIR}/secrets:/run/sisrc/secrets:ro
+    networks:
+      sisrc_control:
+        ipv4_address: 172.30.0.3
+      sisrc_task_pool:
+        ipv4_address: 172.28.0.3
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  sandbox-egress:
+    build: *sisrc_build
+    image: ${SISRC_IMAGE:-sisrc:local}
+    entrypoint: ["/app/sisrc-sandbox"]
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - "-mode=egress"
+      - "-addr=0.0.0.0:8792"
+      - "-policy-url=http://172.30.0.3:8787/api/internal/sandbox-egress/policy"
+      - "-report-url=http://172.30.0.3:8787/api/internal/sandbox-egress/report"
+      - "-token-file=/run/sisrc/secrets/policy.token"
+      - "-protected-cidrs=172.30.0.0/24,127.0.0.0/8,169.254.0.0/16,172.28.0.0/16"
+      - "-tls-cert=/run/sisrc/certs/egress-policy-client.crt"
+      - "-tls-key=/run/sisrc/certs/egress-policy-client.key"
+      - "-tls-ca=/run/sisrc/certs/policy-client-ca.crt"
+    volumes:
+      - ${SISRC_SANDBOX_HOST_DIR:?请设置 SISRC_SANDBOX_HOST_DIR}/secrets:/run/sisrc/secrets:ro
+      - ${SISRC_SANDBOX_HOST_DIR:?请设置 SISRC_SANDBOX_HOST_DIR}/certs:/run/sisrc/certs:ro
+    networks:
+      sisrc_control:
+        ipv4_address: 172.30.0.2
+      # A fixed address on the task network lets Runners resolve and reach the
+      # audited egress gateway (HTTP_PROXY=http://sandbox-egress:8792).
+      sisrc_task_pool:
+        ipv4_address: 172.28.0.2
+    depends_on:
+      sisrc:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8792"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  sandbox-supervisor:
+    build: *sisrc_build
+    image: ${SISRC_IMAGE:-sisrc:local}
+    entrypoint: ["/app/sisrc-sandbox"]
+    user: "65532:65532"
+    # The Supervisor talks to /var/run/docker.sock, which is root:docker(0660)
+    # on the host; join that numeric group without becoming root.
+    group_add:
+      - "${SISRC_DOCKER_GID:-983}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    labels:
+      io.sisrc.component: sandbox-supervisor
+      io.sisrc.supervisor: ${SISRC_SANDBOX_INSTANCE:-sisrc-wsl-supervisor}
+    command:
+      - "-mode=supervisor"
+      - "-addr=0.0.0.0:8791"
+      - "-instance=${SISRC_SANDBOX_INSTANCE:-sisrc-wsl-supervisor}"
+      - "-docker=/usr/bin/docker"
+      - "-runner-image=${SISRC_RUNNER_IMAGE:-sisrc-runner:local}"
+      - "-task-network-pool=sisrc_task_pool"
+      - "-egress-url=http://sandbox-egress:8792"
+      - "-certs-dir=${SISRC_SANDBOX_HOST_DIR:?请设置 SISRC_SANDBOX_HOST_DIR}/certs"
+      - "-cpus=${SISRC_RUNNER_CPUS:-1.0}"
+      - "-memory=${SISRC_RUNNER_MEMORY:-1g}"
+      - "-pids=${SISRC_RUNNER_PIDS:-256}"
+      - "-runtime=${SISRC_SANDBOX_RUNNER_RUNTIME:-}"
+      - "-skills-source=${SISRC_SANDBOX_SKILLS_SOURCE:?请设置 SISRC_SANDBOX_SKILLS_SOURCE}"
+      - "-snapshots-root=${SISRC_SANDBOX_HOST_DIR}/snapshots"
+      - "-workspace-root=${SISRC_SANDBOX_WORKSPACE_ROOT:?请设置 SISRC_SANDBOX_WORKSPACE_ROOT}"
+      - "-egress-ca=${SISRC_SANDBOX_EGRESS_CA:-}"
+      - "-tls-cert=${SISRC_SANDBOX_HOST_DIR}/certs/supervisor-server.crt"
+      - "-tls-key=${SISRC_SANDBOX_HOST_DIR}/certs/supervisor-server.key"
+      - "-tls-ca=${SISRC_SANDBOX_HOST_DIR}/certs/supervisor-client-ca.crt"
+    ports:
+      - "127.0.0.1:8791:8791"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Host paths are mounted at the SAME path inside the Supervisor so the
+      # docker bind mounts it hands to Runner containers resolve identically.
+      - ${SISRC_SANDBOX_HOST_DIR:?请设置 SISRC_SANDBOX_HOST_DIR}/certs:${SISRC_SANDBOX_HOST_DIR}/certs:ro
+      - ${SISRC_SANDBOX_HOST_DIR}/snapshots:${SISRC_SANDBOX_HOST_DIR}/snapshots:rw
+      - ${SISRC_SANDBOX_SKILLS_SOURCE:?请设置 SISRC_SANDBOX_SKILLS_SOURCE}:${SISRC_SANDBOX_SKILLS_SOURCE}:ro
+      - ${SISRC_SANDBOX_WORKSPACE_ROOT:?请设置 SISRC_SANDBOX_WORKSPACE_ROOT}:${SISRC_SANDBOX_WORKSPACE_ROOT}:rw
+    depends_on:
+      sandbox-egress:
+        condition: service_healthy
+    networks:
+      sisrc_control:
+        ipv4_address: 172.30.0.4
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8791"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+networks:
+  sisrc_control:
+    name: ${SISRC_SANDBOX_CONTROL_NETWORK:-sisrc_control}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  sisrc_task_pool:
+    name: ${SISRC_SANDBOX_TASK_NETWORK:-sisrc_task_pool}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

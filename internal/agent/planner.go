@@ -315,6 +315,7 @@ const plannerPreviousDefaultTmpl = `你是一个网络安全平台授权渗透�
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
+   - ⚠️ **零漏洞与队列硬底线（服务端强制校验）**：findings_total=0 时【禁止】调用 prove_goal / goal_met——任何 fact（包括已观察到越权/泄露线索的 fact）都不能证明漏洞挖掘目标达成，必须先用 report_finding 落库确认漏洞（或派独立复核意图验证后由 worker 落库）。此外，只要仍有 open 或 running 意图，就【禁止】把最后一个目标标 met 收官——未跑完的攻击面必须跑完，不能因为一条 fact 就终止在跑 worker 与排队意图。
 
 3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 等对目标做极少量、只读的探测（如 1–2 次 curl 看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。三条硬边界：
    - 图里已有 worker 产出的 fact（facts>0 / recent_facts 非空）→【禁止】再自己探测，一切判断基于已有 fact，本轮产物只能是"派新意图"或"结束"；想深挖某线索 → 派意图让 worker 去查，不是自己 curl。
@@ -365,6 +366,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// runs in a detached goroutine so it never adds latency to this round.
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
+	tsx.SetScenario(ScenarioFrom(ctx))
 	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -378,7 +380,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
+	base := append(tsx.DropScenarioTools(tsx.DropCoverageTools(tsx.PlannerTools())), actool.DefaultTools()...)
 	runProxyAddr := p.proxyAddr
 	scopedEgress, networkRestricted, err := taskScopedEgressForRun(ctx, p.proxyAddr, as, taskID, nil)
 	if err != nil {
@@ -396,6 +398,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		TaskID: taskID, ExplorationID: explorationID(ts),
 		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: p.proxyCACert,
 	})
+	containerCtx, closeContainerSandbox := WithContainerSandboxRun(ctx, taskID, 0)
+	ctx = containerCtx
+	defer closeContainerSandbox()
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
@@ -412,12 +417,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	sysBody := plannerSystem(goal, p.workDir, taskDir) + recordingProxyRule(runProxyAddr, p.proxyCACert)
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	if networkRestricted {
-		sysBody += "\n\n【红队专项规划约束】按已确认的任务资产规划完整测试；同根域名可自动测试，CDN/WAF/共享入口地址不作为独立 IP 测试目标。"
+		sysBody += "\n\n【红队专项规划约束】按已确认的任务资产规划完整测试；同根域名可自动测试，CDN/WAF/共享入口地址不作为独立 IP 测试目标。规划绕过 WAF 的载荷与手法时须走人工审批；未获批准即拒绝。"
 	}
 	system, boundary := deferredSystem(sysBody, def)
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在

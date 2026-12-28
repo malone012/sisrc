@@ -30,6 +30,8 @@ import (
 	"github.com/dukeimp/sisrc/internal/llmpool"
 	"github.com/dukeimp/sisrc/internal/llmrec"
 	"github.com/dukeimp/sisrc/internal/report"
+	"github.com/dukeimp/sisrc/internal/sandbox"
+	"github.com/dukeimp/sisrc/internal/scenario"
 	"github.com/dukeimp/sisrc/internal/traffic"
 )
 
@@ -52,6 +54,7 @@ type Server struct {
 	backgroundWG sync.WaitGroup
 
 	skillDir     string // root directory for skill subdirectories
+	dataDir      string // runtime data directory used for sandbox bootstrap
 	jwtKey       []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 	jwtKeyMu     sync.RWMutex
 	jwtKeyPath   string
@@ -162,7 +165,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		cancel()
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, jwtKey: key,
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, dataDir: dataDir, jwtKey: key,
 		jwtKeyPath: filepath.Join(keyDir, jwtKeyFilename), chatBusy: map[string]bool{}, conversationDeleting: map[string]bool{},
 		conversationFileOps: map[string]int{},
 		chatCancel:          map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
@@ -370,14 +373,14 @@ func (s *Server) agentMaxTurns(key string) int {
 }
 
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an
-// agent key (0 = unlimited; 1200 fallback when no DB or no row, matching schema).
+// agent key (0 = unlimited; 2400 fallback when no DB or no row, matching schema).
 func (s *Server) agentRunSeconds(key string) int {
 	if s.m.pg == nil {
-		return 1200
+		return 2400
 	}
 	a, err := s.m.pg.GetAgentByKey(key)
 	if err != nil || a == nil {
-		return 1200
+		return 2400
 	}
 	return a.RunSecs
 }
@@ -715,10 +718,14 @@ func (s *Server) Handler() http.Handler {
 	s.registerAssistantRoutes(mux)
 	s.registerSideRoutes(mux)
 	s.registerHoneypotRoutes(mux)
+	s.registerSandboxRoutes(mux)
+	s.registerArtexParityRoutes(mux)
 	s.registerProxyVPNRoutes(mux)
 	s.registerSystemStatusRoutes(mux)
 	s.registerOperationsRoutes(mux)
 	s.registerAssetFindRoutes(mux)
+	s.registerAssetCheckRoutes(mux)
+	s.registerAssetIntelRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
@@ -1575,12 +1582,14 @@ type createTaskReq struct {
 	CategoryID           *int64   `json:"category_id,omitempty"`
 	Description          string   `json:"description"`
 	Goal                 string   `json:"goal"`
+	Mode                 string   `json:"mode,omitempty"` // 测试场景: src | pentest | intranet | audit | highrisk | mobile | ai;省略=src
+	SandboxIsolation     *bool    `json:"sandbox_isolation,omitempty"` // 沙箱隔离与蜜罐规避;省略=按全局默认策略(默认开)
 	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置
 	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
 	SourceTaskIDs        []string `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
 	CompanyIDs           []int64  `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
 	TimeoutSeconds       int      `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
+	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认120(2min);下限=默认=120,低于自动抬到120
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
@@ -1676,6 +1685,27 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = "未命名任务"
 	}
+	mode, modeOK := scenario.ParseStrict(req.Mode)
+	if !modeOK {
+		writeErr(w, 400, "测试场景只能是 "+scenario.NameList())
+		return
+	}
+	sandboxIsolation, sandboxPolicy, err := s.resolveCreateTaskSandbox(r.Context(), req.SandboxIsolation)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// If a local Docker backend is available, trigger an idempotent auto-bootstrap
+	// of the container runtime so the task gets an isolated execution boundary
+	// without requiring the operator to run any deployment script.
+	if sandboxIsolation && sandbox.LocalDockerReady() {
+		s.StartContainerRuntimeBootstrap(context.WithoutCancel(r.Context()))
+		// Wait briefly on first task so the container boundary is up before work starts.
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) && !autoRuntimeReadyNow() {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
 	}
@@ -1717,7 +1747,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
-		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
+		Name: strings.TrimSpace(req.Name), Mode: string(mode), CategoryID: req.CategoryID,
+		SandboxIsolation: &sandboxIsolation, SandboxPolicy: sandboxPolicy,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled:                  req.CoverageEnabled,
@@ -3365,7 +3396,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
+		"enabled":   true, // 流量捕获常开，不再跟随开关
 		"proxy":     s.m.ProxyAddr(),
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
@@ -3599,12 +3630,9 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"python_interpreter": p})
 }
 
-// putSettings applies a settings change. Toggling traffic_capture rebuilds the
-// agents (applyLLM) so the new proxy/traffic-tools/prompt state takes hold — when
-// off, agents get no proxy config, no traffic tools, and no proxy prompt content.
+// putSettings applies a settings change. 流量捕获常开，不再接受 traffic_capture 开关。
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool `json:"traffic_capture"`
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
 		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
@@ -3753,13 +3781,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
-	}
-	if req.TrafficCapture != nil {
-		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
 	}
 	if req.GlobalProxy != nil {
 		// A manual global-proxy save supersedes an OpenVPN line or automatic

@@ -130,6 +130,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			}
 			return out, err
 		}
+		// ARTEX-Pro parity: automatic report writing pauses with the task.
+		if s.m.pg != nil {
+			if id, ok := canonicalTaskID(t.ID); ok {
+				_, _ = s.m.pg.Exec(`UPDATE tasks SET report_paused=true WHERE id=$1`, id)
+			}
+		}
 		// Main Agent is independently cancellable. Only cancel its current turn
 		// after the persistent pause commits, so a failed control request is fully
 		// compensated and does not lose an otherwise valid conversation turn.
@@ -141,6 +147,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if err != nil {
 			return out, err
 		}
+		if s.m.pg != nil {
+			if id, ok := canonicalTaskID(t.ID); ok {
+				_, _ = s.m.pg.Exec(`UPDATE tasks SET report_paused=false WHERE id=$1`, id)
+			}
+		}
+		wakeReportRecovery(s)
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
 		lifecycle := t.lifecycleSnapshot()

@@ -269,8 +269,383 @@ html {
   animation: sisrc-assistant-float 4s ease-in-out infinite;
 }
 
+@keyframes sisrc-assistant-hop {
+  0% {
+    transform: translateY(0) scale(1);
+  }
+
+  30% {
+    transform: translateY(-14px) scale(1.04, 0.96);
+  }
+
+  55% {
+    transform: translateY(0) scale(0.96, 1.05);
+  }
+
+  75% {
+    transform: translateY(-5px) scale(1.01);
+  }
+
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sisrc-assistant-pet {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+
+  20% {
+    transform: rotate(-8deg) scale(1.04);
+  }
+
+  40% {
+    transform: rotate(8deg) scale(1.04);
+  }
+
+  60% {
+    transform: rotate(-5deg) scale(1.02);
+  }
+
+  80% {
+    transform: rotate(4deg) scale(1.02);
+  }
+}
+
+@keyframes sisrc-assistant-spin {
+  0% {
+    transform: rotate(0) scale(1);
+  }
+
+  50% {
+    transform: rotate(180deg) scale(1.07);
+  }
+
+  100% {
+    transform: rotate(360deg) scale(1);
+  }
+}
+
+@keyframes sisrc-assistant-settle {
+  0% {
+    transform: scale(1.06, 0.94);
+  }
+
+  45% {
+    transform: scale(0.95, 1.05);
+  }
+
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes sisrc-assistant-nod {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+
+  40% {
+    transform: translateY(5px) scale(0.99);
+  }
+}
+
+@keyframes sisrc-assistant-bubble {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.92);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sisrc-assistant-shake {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+
+  15% {
+    transform: rotate(-11deg);
+  }
+
+  30% {
+    transform: rotate(11deg);
+  }
+
+  45% {
+    transform: rotate(-9deg);
+  }
+
+  60% {
+    transform: rotate(9deg);
+  }
+
+  75% {
+    transform: rotate(-5deg);
+  }
+
+  90% {
+    transform: rotate(4deg);
+  }
+}
+
+@keyframes sisrc-assistant-bounce {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+
+  22% {
+    transform: translateY(-28px) scale(1.02, 0.97);
+  }
+
+  40% {
+    transform: translateY(0) scale(1.1, 0.9);
+  }
+
+  58% {
+    transform: translateY(-13px) scale(1.01, 0.98);
+  }
+
+  74% {
+    transform: translateY(0) scale(1.05, 0.95);
+  }
+
+  88% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes sisrc-assistant-peek {
+  0%,
+  100% {
+    transform: translateX(0) rotate(0);
+  }
+
+  25% {
+    transform: translateX(-9px) rotate(-6deg);
+  }
+
+  55% {
+    transform: translateX(9px) rotate(6deg);
+  }
+
+  80% {
+    transform: translateX(-3px) rotate(-2deg);
+  }
+}
+
+@keyframes sisrc-assistant-wake {
+  0% {
+    transform: translateY(4px) scale(0.92, 1.04);
+  }
+
+  45% {
+    transform: translateY(-16px) scale(1.05, 0.96);
+  }
+
+  70% {
+    transform: translateY(2px) scale(0.98, 1.02);
+  }
+
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sisrc-assistant-jelly {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+
+  20% {
+    transform: scale(1.14, 0.86);
+  }
+
+  40% {
+    transform: scale(0.9, 1.1);
+  }
+
+  60% {
+    transform: scale(1.07, 0.94);
+  }
+
+  80% {
+    transform: scale(0.97, 1.03);
+  }
+}
+
+@keyframes sisrc-assistant-dizzy {
+  0%,
+  100% {
+    transform: translateX(0) rotate(0);
+  }
+
+  15% {
+    transform: translateX(-7px) rotate(-16deg);
+  }
+
+  30% {
+    transform: translateX(7px) rotate(16deg);
+  }
+
+  45% {
+    transform: translateX(-6px) rotate(-13deg);
+  }
+
+  60% {
+    transform: translateX(6px) rotate(13deg);
+  }
+
+  78% {
+    transform: translateX(-3px) rotate(-7deg);
+  }
+}
+
+@keyframes sisrc-assistant-doze {
+  0%,
+  100% {
+    transform: rotate(0) translateY(0) scale(1, 1);
+  }
+
+  50% {
+    transform: rotate(5deg) translateY(2px) scale(0.985, 1.02);
+  }
+}
+
+@keyframes sisrc-assistant-think {
+  0%,
+  100% {
+    transform: rotate(-3deg) translateY(-1px);
+  }
+
+  50% {
+    transform: rotate(3deg) translateY(1px);
+  }
+}
+
+@keyframes sisrc-assistant-zzz {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.6);
+  }
+
+  20% {
+    opacity: 0.9;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate(16px, -26px) scale(1.15);
+  }
+}
+
+@keyframes sisrc-assistant-sparkle {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.4);
+  }
+
+  25% {
+    opacity: 1;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate(var(--dx, 0), var(--dy, -22px)) scale(1.1);
+  }
+}
+
+.sisrc-assistant-hop {
+  animation: sisrc-assistant-hop 0.62s ease-out;
+}
+
+.sisrc-assistant-pet {
+  animation: sisrc-assistant-pet 0.72s ease-in-out;
+}
+
+.sisrc-assistant-spin {
+  animation: sisrc-assistant-spin 0.82s cubic-bezier(0.3, 0.8, 0.3, 1);
+}
+
+.sisrc-assistant-settle {
+  animation: sisrc-assistant-settle 0.45s ease-out;
+}
+
+.sisrc-assistant-nod {
+  animation: sisrc-assistant-nod 0.45s ease-in-out;
+}
+
+.sisrc-assistant-shake {
+  animation: sisrc-assistant-shake 0.6s ease-in-out;
+}
+
+.sisrc-assistant-bounce {
+  animation: sisrc-assistant-bounce 0.8s ease-out;
+}
+
+.sisrc-assistant-peek {
+  animation: sisrc-assistant-peek 0.9s ease-in-out;
+}
+
+.sisrc-assistant-wake {
+  animation: sisrc-assistant-wake 0.55s cubic-bezier(0.3, 0.9, 0.4, 1.1);
+}
+
+.sisrc-assistant-jelly {
+  animation: sisrc-assistant-jelly 0.65s ease-out;
+}
+
+.sisrc-assistant-dizzy {
+  animation: sisrc-assistant-dizzy 1.05s ease-in-out;
+}
+
+.sisrc-assistant-doze {
+  animation: sisrc-assistant-doze 2.6s ease-in-out infinite;
+}
+
+.sisrc-assistant-think {
+  animation: sisrc-assistant-think 1.5s ease-in-out infinite;
+}
+
+.sisrc-assistant-zzz {
+  animation: sisrc-assistant-zzz 2.2s ease-out infinite;
+}
+
+.sisrc-assistant-sparkle {
+  animation: sisrc-assistant-sparkle 0.85s ease-out forwards;
+}
+
+.sisrc-assistant-bubble {
+  animation: sisrc-assistant-bubble 0.18s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .sisrc-assistant-float {
+  .sisrc-assistant-float,
+  .sisrc-assistant-hop,
+  .sisrc-assistant-pet,
+  .sisrc-assistant-spin,
+  .sisrc-assistant-settle,
+  .sisrc-assistant-nod,
+  .sisrc-assistant-shake,
+  .sisrc-assistant-bounce,
+  .sisrc-assistant-peek,
+  .sisrc-assistant-wake,
+  .sisrc-assistant-jelly,
+  .sisrc-assistant-dizzy,
+  .sisrc-assistant-doze,
+  .sisrc-assistant-think,
+  .sisrc-assistant-zzz,
+  .sisrc-assistant-sparkle,
+  .sisrc-assistant-bubble {
     animation: none;
   }
 }

@@ -17,6 +17,7 @@ import {
   Search,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Target,
   Terminal,
@@ -78,6 +79,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "llm-records", title: "LLM 录制", url: "/function/llm-records", icon: Radio },
       { id: "approvals", title: "审批记录", url: "/system/intercept/approvals", icon: ClipboardList },
       { id: "honeypot", title: "反 AI 蜜罐", url: "/system/honeypot", icon: Radar },
+      { id: "sandbox", title: "沙箱隔离", url: "/system/sandbox", icon: ShieldCheck },
       { id: "workspace", title: "工作空间", url: "/function/workspace", icon: FolderOpen },
     ],
   },
@@ -85,7 +87,7 @@ export const sidebarItems: NavGroup[] = [
     id: 2,
     label: "系统",
     items: [
-      { id: "llm", title: "LLM", url: "/system/llm", icon: Brain },
+      { id: "llm", title: "模型设置", url: "/system/llm", icon: Brain },
       { id: "intercept", title: "拦截规则", url: "/system/intercept", icon: ShieldAlert },
       { id: "assistant", title: "助手设置", url: "/system/assistant", icon: Bot },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },
@@ -93,7 +95,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
       {
         id: "cyberspace-search",
-        title: "网络空间搜索引擎（实验功能）",
+        title: "空间引擎",
         url: "/system/cyberspace-search",
         icon: CyberspaceSearchIcon,
       },

@@ -480,7 +480,7 @@ func ValidateDSL(dsl string) error {
 // CountDSL returns the total number of assets matching a DSL expression (and optional
 // type), for server-side pagination — same WHERE as QueryDSL, without LIMIT/OFFSET.
 // taskID > 0 scopes the count to assets attached to that task.
-func (s *AssetStore) CountDSL(dsl, typ string, taskID int64) (int, error) {
+func (s *AssetStore) CountDSL(dsl, typ string, taskID int64, category ...string) (int, error) {
 	node, err := ParseDSL(dsl)
 	if err != nil {
 		return 0, err
@@ -492,6 +492,10 @@ func (s *AssetStore) CountDSL(dsl, typ string, taskID int64) (int, error) {
 	if typ != "" {
 		args = append(args, typ)
 		where += fmt.Sprintf(" AND type = $%d", len(args))
+	}
+	if len(category) > 0 && category[0] != "" {
+		args = append(args, category[0])
+		where += fmt.Sprintf(" AND extra->'discovery_categories' ? $%d", len(args))
 	}
 	if taskID > 0 {
 		args = append(args, taskID)
@@ -506,7 +510,7 @@ func (s *AssetStore) CountDSL(dsl, typ string, taskID int64) (int, error) {
 // typ is an optional asset type filter applied independently of the DSL expression.
 // taskID > 0 scopes results to assets attached to that task and hydrates each
 // row's per-task source metadata (as QueryByTask does).
-func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) ([]*Asset, error) {
+func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int, category ...string) ([]*Asset, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -524,6 +528,10 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 	if typ != "" {
 		args = append(args, typ)
 		where += fmt.Sprintf(" AND type = $%d", len(args))
+	}
+	if len(category) > 0 && category[0] != "" {
+		args = append(args, category[0])
+		where += fmt.Sprintf(" AND extra->'discovery_categories' ? $%d", len(args))
 	}
 	if taskID > 0 {
 		args = append(args, taskID)

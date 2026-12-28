@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 
 // version is the build version, injected at release time via
 // -ldflags "-X main.version=<tag>". Defaults to the current project version for manual builds.
-var version = "0.0.1"
+var version = "0.0.3"
 
 const banner = `
     _    ____ _____ _______  __
@@ -51,12 +52,36 @@ func main() {
 }
 
 func run() int {
+	if len(os.Args) > 1 && os.Args[1] == "sandbox-exec" {
+		return runSandboxExec()
+	}
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
 		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		// WSL/Docker sandbox runtime integration.
+		sandboxTokenFile     = flag.String("sandbox-egress-policy-token-file", "", "file containing the shared internal token for sandbox egress")
+		sandboxSupervisorURL = flag.String("sandbox-supervisor-url", "", "mTLS URL of the WSL Sandbox Supervisor (empty = native egress gate)")
+		sandboxTLSCert       = flag.String("sandbox-supervisor-tls-cert", "", "mTLS client cert for Supervisor health checks")
+		sandboxTLSKey        = flag.String("sandbox-supervisor-tls-key", "", "mTLS client key for Supervisor health checks")
+		sandboxTLSCA         = flag.String("sandbox-supervisor-tls-ca", "", "mTLS CA bundle for Supervisor health checks")
 	)
 	flag.Parse()
+
+	if *sandboxTokenFile != "" {
+		raw, err := os.ReadFile(*sandboxTokenFile)
+		if err != nil {
+			log.Printf("[sandbox] 读取内部令牌失败: %v", err)
+		} else {
+			server.SetSandboxRuntimeConfig(server.SandboxRuntimeConfig{
+				PolicyToken:       strings.TrimSpace(string(raw)),
+				SupervisorURL:     *sandboxSupervisorURL,
+				SupervisorTLSCert: *sandboxTLSCert,
+				SupervisorTLSKey:  *sandboxTLSKey,
+				SupervisorTLSCA:   *sandboxTLSCA,
+			})
+		}
+	}
 
 	// hand the build version to the server package so GET /api/health can report it
 	// to the frontend top bar.

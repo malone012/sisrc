@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"sort"
 	"strconv"
 	"time"
@@ -75,6 +76,14 @@ INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, late
 VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
 		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+	if err == nil && u.TaskID != "" {
+		if tid, ok := canonicalNumericID(u.TaskID); ok {
+			if paused, _, _, usageErr := d.AddTaskTokenUsage(context.Background(), tid, u.InputTokens, u.OutputTokens); paused && usageErr == nil {
+				// Blind insert: notification fan-out must never break metering.
+				_, _ = d.Exec(`INSERT INTO notification_events(kind, snapshot) VALUES ('task_token_limit_paused', jsonb_build_object('task_id',$1::text,'title','任务 Token 上限触顶已自动暂停','detail','累计 Token 达到任务上限，可在暂停期间调整上限'))`, tid)
+			}
+		}
+	}
 	return err
 }
 

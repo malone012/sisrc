@@ -1534,3 +1534,66 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 	}
 	return out, rows.Err()
 }
+
+// CountsByDiscoveryCategory returns asset counts for evidence-based categories
+// stored in assets.extra->'discovery_categories' (mini/search/dns/cert/mobile).
+func (s *AssetStore) CountsByDiscoveryCategory(taskID int64) (map[string]int, error) {
+	q := `SELECT cat, COUNT(*) FROM assets,
+		jsonb_array_elements_text(COALESCE(extra->'discovery_categories', '[]'::jsonb)) AS cat`
+	var args []any
+	if taskID > 0 {
+		q += ` WHERE $1 = ANY(task_ids)`
+		args = append(args, taskID)
+	}
+	q += ` GROUP BY cat`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanTypeCounts(rows)
+}
+
+// CountByDiscoveryCategory counts assets tagged with a discovery category.
+func (s *AssetStore) CountByDiscoveryCategory(category string, companyID, taskID int64) (int, error) {
+	where, args := `WHERE extra->'discovery_categories' ? $1`, []any{category}
+	if companyID > 0 {
+		args = append(args, companyID)
+		where += fmt.Sprintf(" AND company_id = $%d", len(args))
+	}
+	if taskID > 0 {
+		args = append(args, taskID)
+		where += fmt.Sprintf(" AND $%d = ANY(task_ids)", len(args))
+	}
+	var n int
+	err := s.db.QueryRow("SELECT count(*) FROM assets "+where, args...).Scan(&n)
+	return n, err
+}
+
+// QueryByDiscoveryCategory returns a paginated asset list for a discovery category.
+func (s *AssetStore) QueryByDiscoveryCategory(category string, companyID, taskID int64, limit, offset int) ([]*Asset, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	where, args := `WHERE extra->'discovery_categories' ? $1`, []any{category}
+	if companyID > 0 {
+		args = append(args, companyID)
+		where += fmt.Sprintf(" AND company_id = $%d", len(args))
+	}
+	if taskID > 0 {
+		args = append(args, taskID)
+		where += fmt.Sprintf(" AND $%d = ANY(task_ids)", len(args))
+	}
+	args = append(args, limit, offset)
+	q := assetSelectCols + " " + where +
+		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAssets(rows)
+}

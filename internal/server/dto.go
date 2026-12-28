@@ -39,6 +39,12 @@ type TaskDTO struct {
 	PinnedAt           string             `json:"pinned_at,omitempty"`
 	Description        string             `json:"description"`
 	Goal               string             `json:"goal"`
+	Mode               string             `json:"mode"` // 测试场景: src | pentest | intranet | audit | highrisk | mobile | ai
+	SandboxIsolation   bool               `json:"sandbox_isolation"` // 沙箱隔离与蜜罐规避（创建时固化）
+	SandboxOccupied    bool               `json:"sandbox_occupied"`  // 沙箱 Runner 占用中
+	TokenLimit         int                `json:"token_limit"`       // 任务累计 Token 上限；0=不限
+	TokenUsed          int64              `json:"token_used"`        // 任务累计已用 Token
+	ReportPaused       bool               `json:"report_paused"`     // 暂停时报告撰写同步暂停
 	Status             string             `json:"status"` // created | running | paused | done | failed
 	CreatedAt          string             `json:"created_at"`
 	CreatedUnix        int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
@@ -140,6 +146,12 @@ func taskDTO(t *Task, status string) TaskDTO {
 		PinnedAt:           completedRFC(lifecycle.PinnedAt),
 		Description:        t.Description,
 		Goal:               t.Goal,
+		Mode:               lifecycle.Mode,
+		SandboxIsolation:   t.SandboxIsolation,
+		SandboxOccupied:    t.SandboxOccupied,
+		TokenLimit:         t.TokenLimit,
+		TokenUsed:          t.TokenUsed,
+		ReportPaused:       t.ReportPaused,
 		Status:             status,
 		CreatedAt:          rfc3339(time.Unix(t.CreatedAt, 0)),
 		CreatedUnix:        t.CreatedAt,

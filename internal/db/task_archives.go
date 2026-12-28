@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 4
+	TaskArchiveFormatVersion       = 6
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 )
@@ -591,6 +591,15 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_redteam_authorization_scopes", `SELECT * FROM task_redteam_authorization_scopes WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_intercept_rules", `SELECT * FROM task_intercept_rules WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_security_events", `SELECT * FROM task_security_events WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"honeypot_llm_evaluations", `SELECT * FROM honeypot_llm_evaluations WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"honeypot_feature_snapshots", `SELECT * FROM honeypot_feature_snapshots WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_candidates", `SELECT * FROM finding_candidates WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_report_recoveries", `SELECT * FROM finding_report_recoveries WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"planner_todolists", `SELECT * FROM planner_todolists WHERE task_id=$1`, []any{taskID}},
+		{"sandbox_honeypot_endpoints", `SELECT * FROM sandbox_honeypot_endpoints WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"sandbox_honeypot_events", `SELECT * FROM sandbox_honeypot_events WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_delivery_reports", `SELECT * FROM finding_delivery_reports WHERE task_id=$1 ORDER BY finding_id`, []any{taskID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
 		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},

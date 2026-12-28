@@ -20,6 +20,14 @@ import (
 const (
 	assetFindMaxTargets = 10
 	assetFindMaxItems   = 100
+	// assetFindActiveSentinel marks a job that must chain the active detector
+	// after passive discovery. Stored in Providers so the intent survives a
+	// restart; the provider loop skips it.
+	assetFindActiveSentinel = "__active_check"
+	// assetFindIntelSentinel marks a "quick" job: start from OSINT intel
+	// collection (CT/DNS/search/open on, cyber/github/code off), then chain
+	// the active detector on every discovered host.
+	assetFindIntelSentinel = "__intel_first"
 )
 
 var assetFindManagers sync.Map // map[*Server]*assetFindManager; Server remains unchanged
@@ -35,6 +43,7 @@ func (s *Server) registerAssetFindRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/assetfind/jobs/{id}", manager.deleteJob)
 	mux.HandleFunc("GET /api/assetfind/jobs/{id}/items", manager.items)
 	mux.HandleFunc("POST /api/assetfind/jobs/{id}/import", manager.importItems)
+	mux.HandleFunc("POST /api/assetfind/jobs/{id}/sync-assets", manager.syncAssets)
 	mux.HandleFunc("POST /api/assetfind/jobs/{id}/create-task", manager.createTask)
 }
 
@@ -111,6 +120,11 @@ type assetFindCreateRequest struct {
 	Name      string   `json:"name"`
 	Targets   []string `json:"targets"`
 	Providers []string `json:"providers"`
+	// Full chains the active detector after passive discovery, then merges
+	// its results back into this job so the page shows one combined set.
+	Full bool `json:"full"`
+	// Mode "quick" means intel-first discovery (OSINT -> active detection).
+	Mode string `json:"mode"`
 }
 
 func decodeAssetFindJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -132,15 +146,50 @@ func (m *assetFindManager) createJob(w http.ResponseWriter, r *http.Request) {
 	if !decodeAssetFindJSON(w, r, &req) {
 		return
 	}
-	targets, err := normalizeAssetFindTargets(req.Targets)
+	quick := strings.EqualFold(strings.TrimSpace(req.Mode), "quick")
+	var err error
+	// Quick mode accepts a domain OR a free-form organisation name; keep the
+	// raw inputs so the intel collector can decide (name -> LLM leads).
+	var targets []string
+	if quick {
+		seen := map[string]bool{}
+		for _, raw := range req.Targets {
+			v := strings.TrimSpace(raw)
+			if v != "" && !seen[v] {
+				seen[v] = true
+				targets = append(targets, v)
+			}
+		}
+		if len(targets) == 0 {
+			writeErr(w, http.StatusBadRequest, "请输入域名或名称")
+			return
+		}
+	} else {
+		targets, err = normalizeAssetFindTargets(req.Targets)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	var providers []string
+	if quick {
+		// Quick mode does not need a cyberspace provider; normalize only the
+		// ones the user actually selected, tolerating an empty selection.
+		providers, err = normalizeAssetFindProviders(req.Providers)
+		if len(req.Providers) == 0 {
+			providers, err = []string{}, nil
+		}
+	} else {
+		providers, err = normalizeAssetFindProviders(req.Providers)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	providers, err := normalizeAssetFindProviders(req.Providers)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+	if quick {
+		providers = append(providers, assetFindIntelSentinel, assetFindActiveSentinel)
+	} else if req.Full {
+		providers = append(providers, assetFindActiveSentinel)
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -149,9 +198,18 @@ func (m *assetFindManager) createJob(w http.ResponseWriter, r *http.Request) {
 	if runes := []rune(name); len(runes) > 80 {
 		name = string(runes[:80])
 	}
+	realProviderCount := len(providers)
+	if quick {
+		realProviderCount -= 2
+		if realProviderCount < 0 {
+			realProviderCount = 0
+		}
+	} else if req.Full && realProviderCount > 0 {
+		realProviderCount--
+	}
 	job := db.AssetFindJob{
 		ID: uuid.NewString(), Name: name, Targets: targets, Providers: providers,
-		Status: "queued", Phase: "queued", Total: len(targets)*len(providers) + 2,
+		Status: "queued", Phase: "queued", Total: len(targets)*realProviderCount + 3,
 		Warnings: []string{},
 	}
 	if err := pg.CreateAssetFindJob(r.Context(), &job); err != nil {

@@ -829,6 +829,25 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
 	return n, err
 }
 
+// CountRunningIntents counts intents currently claimed by a worker. Used by the
+// goal-completion guard so a task cannot be declared done while work is in flight.
+func (s *ExplorationStore) CountRunningIntents() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID).Scan(&n)
+	return n, err
+}
+
+// CountFindings counts confirmed vulnerability findings recorded in this
+// exploration. The goal-completion guard requires at least one so that a bare
+// fact can never mark a vulnerability-hunting goal met.
+func (s *ExplorationStore) CountFindings() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2`, s.expID, KindFinding).Scan(&n)
+	return n, err
+}
+
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))

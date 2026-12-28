@@ -211,7 +211,7 @@ else
   [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"
   [[ -z "${PGPASSWORD:-}" && -n "${POSTGRES_PASSWORD:-}" ]] && export PGPASSWORD="$POSTGRES_PASSWORD"
 
-  info "目标：容器 $CONTAINER 内 psql -U $DUSER -d $DNAME（exec=$EXEC_KIND）"
+  info "目标：容器 $CONTAINER 内 psql -U $DUSER -d ${DNAME}（exec=${EXEC_KIND}）"
   if [[ "$ASSUME_YES" -ne 1 ]]; then
     read -r -p "确认在该容器数据库重置 SISRC 密码？[y/N] " ans
     [[ "$ans" == "y" || "$ans" == "Y" ]] || die "已取消"

@@ -644,7 +644,6 @@ export default function ProxyVPNPage() {
   const rotationStatus: RotationStatus | undefined = payload?.rotation;
   const proxyEnabled = Boolean(rotationStatus?.entry_active);
   const llmEnabled = Boolean(rotationStatus?.llm_enabled);
-  const enabledNodeCount = allNodes.filter((node) => node.enabled).length;
 
   const nodeName = React.useCallback(
     (id?: string): string => {
@@ -747,7 +746,7 @@ export default function ProxyVPNPage() {
         </Alert>
       )}
 
-        <Tabs value={pageTab} onValueChange={setPageTab} className="gap-4">
+      <Tabs value={pageTab} onValueChange={setPageTab} className="gap-4">
         <TabsList variant="line" className="w-full justify-start gap-4 border-b">
           <TabsTrigger value="openvpn" className="flex-none px-1">
             OpenVPN 专线
@@ -836,27 +835,6 @@ export default function ProxyVPNPage() {
                     disabled={llmBusy || loading}
                     onCheckedChange={(checked) => void toggleLLM(checked)}
                   />
-                </div>
-              </div>
-
-              <div className="grid gap-3 text-sm sm:grid-cols-2">
-                <div className="rounded-lg border bg-muted/20 p-3">
-                  <div className="text-muted-foreground text-xs">可用节点池</div>
-                  <div className="mt-1 font-medium">
-                    {rotationStatus?.usable_count ?? 0} / {enabledNodeCount}
-                  </div>
-                  <div className="mt-1 text-muted-foreground text-xs">
-                    仅 30 分钟内真实回显成功的启用节点参与轮换；池子为空时本次切换跳过并记录。
-                  </div>
-                </div>
-                <div className="rounded-lg border bg-muted/20 p-3">
-                  <div className="text-muted-foreground text-xs">请求与切换</div>
-                  <div className="mt-1 font-medium">累计 {rotationStatus?.request_count ?? 0} 个请求</div>
-                  <div className="mt-1 text-muted-foreground text-xs">
-                    {rotation.mode === "count"
-                      ? `本轮 ${rotationStatus?.request_seen ?? 0} / ${rotationStatus?.request_threshold ?? 0}`
-                      : `上次切换：${formatTime(rotationStatus?.last_switch_at)}`}
-                  </div>
                 </div>
               </div>
 

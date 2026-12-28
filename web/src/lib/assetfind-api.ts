@@ -67,7 +67,7 @@ export function getAssetFindJob(id: string) {
   return http<AssetFindJob>(`/assetfind/jobs/${encodeURIComponent(id)}`);
 }
 
-export function createAssetFindJob(input: { name: string; targets: string[]; providers: string[] }) {
+export function createAssetFindJob(input: { name: string; targets: string[]; providers: string[]; full?: boolean; mode?: string }) {
   return http<AssetFindJob>("/assetfind/jobs", { method: "POST", body: JSON.stringify(input) });
 }
 
@@ -93,6 +93,18 @@ export function importAssetFindItems(id: string, itemIDs: number[]) {
     `/assetfind/jobs/${encodeURIComponent(id)}/import`,
     { method: "POST", body: JSON.stringify({ item_ids: itemIDs }) },
   );
+}
+
+export function syncAssetFindAssets(id: string) {
+  return http<{
+    ok: true;
+    total: number;
+    synced: number;
+    already: number;
+    skipped: number;
+    by_type: Record<string, number>;
+    warnings?: string[];
+  }>(`/assetfind/jobs/${encodeURIComponent(id)}/sync-assets`, { method: "POST" });
 }
 
 export function createAssetFindTask(

@@ -7,7 +7,14 @@ set -u
 if [ -z "${BASH_VERSION-}" ]; then exec bash "$0" "$@"; fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST="${SISRC_HOST:-127.0.0.1}"
+HOST="${SISRC_HOST:-}"
+if [ -z "$HOST" ] && grep -qi microsoft /proc/version 2>/dev/null; then
+  # Inside WSL, bind all interfaces so the Windows host can reach SISRC via the
+  # WSL IP (Windows localhost forwarding is not always enabled).
+  HOST="0.0.0.0"
+else
+  HOST="${HOST:-127.0.0.1}"
+fi
 PORT="${SISRC_PORT:-8787}"
 PROXY="${SISRC_PROXY:-127.0.0.1:8788}"
 DATA_DIR="${SISRC_DATA_DIR:-$ROOT/data}"
@@ -168,6 +175,18 @@ elf_machine_ok() {
   [ "$(uname -s)" != "Linux" ] || [ "$(od -An -tx1 -j 18 -N 2 "$file" 2>/dev/null | tr -d ' \n')" = "$expected" ]
 }
 
+# 若 start-local.sh 刚在 dist/ 下重建了 Linux 控制面二进制，自动刷新 bin/sisrc。
+case "$(uname -s):$(uname -m)" in
+  Linux:x86_64|Linux:amd64) DIST_BIN="$ROOT/dist/linux-amd64/sisrc" ;;
+  Linux:aarch64|Linux:arm64) DIST_BIN="$ROOT/dist/linux-arm64/sisrc" ;;
+  *) DIST_BIN="" ;;
+esac
+if [ -n "$DIST_BIN" ] && [ -f "$DIST_BIN" ] && [ "$DIST_BIN" -nt "$BIN" ] \
+   && bin_matches_os "$DIST_BIN" && elf_machine_ok "$DIST_BIN"; then
+  cp "$DIST_BIN" "$BIN" && chmod +x "$BIN"
+  say "已用 $DIST_BIN 更新 bin/sisrc"
+fi
+
 if ! bin_matches_os "$BIN" || ! elf_machine_ok "$BIN"; then
   PREBUILT=""
   case "$(uname -s):$(uname -m)" in
@@ -251,7 +270,20 @@ forward() { [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true; }
 trap cleanup EXIT
 trap forward INT TERM
 
-"$BIN" -addr "$HOST:$PORT" -proxy "$PROXY" -data "$DATA_DIR" &
+SANDBOX_EXTRA_ARGS=()
+LOCAL_SANDBOX_ENV="$ROOT/deploy/wsl/.env.local"
+if [ -f "$LOCAL_SANDBOX_ENV" ]; then
+  # shellcheck disable=SC1090
+  set -a; . "$LOCAL_SANDBOX_ENV"; set +a
+  [ -n "${SISRC_SANDBOX_SUPERVISOR_URL:-}" ] && SANDBOX_EXTRA_ARGS+=(-sandbox-supervisor-url "$SISRC_SANDBOX_SUPERVISOR_URL")
+  [ -n "${SISRC_SANDBOX_SUPERVISOR_TLS_CERT:-}" ] && SANDBOX_EXTRA_ARGS+=(-sandbox-supervisor-tls-cert "$SISRC_SANDBOX_SUPERVISOR_TLS_CERT")
+  [ -n "${SISRC_SANDBOX_SUPERVISOR_TLS_KEY:-}" ] && SANDBOX_EXTRA_ARGS+=(-sandbox-supervisor-tls-key "$SISRC_SANDBOX_SUPERVISOR_TLS_KEY")
+  [ -n "${SISRC_SANDBOX_SUPERVISOR_TLS_CA:-}" ] && SANDBOX_EXTRA_ARGS+=(-sandbox-supervisor-tls-ca "$SISRC_SANDBOX_SUPERVISOR_TLS_CA")
+  [ -n "${SISRC_SANDBOX_EGRESS_POLICY_TOKEN_FILE:-}" ] && SANDBOX_EXTRA_ARGS+=(-sandbox-egress-policy-token-file "$SISRC_SANDBOX_EGRESS_POLICY_TOKEN_FILE")
+  say "已检测到本机沙箱运行时配置：$SISRC_SANDBOX_SUPERVISOR_URL"
+fi
+
+"$BIN" -addr "$HOST:$PORT" -proxy "$PROXY" -data "$DATA_DIR" "${SANDBOX_EXTRA_ARGS[@]}" &
 child=$!
 echo "$child" > "$PID_FILE"
 printf '%s:%s\n' "$HOST" "$PORT" > "$ADDR_FILE"
@@ -266,6 +298,10 @@ while [ "$i" -lt 25 ]; do
 done
 if [ "$ready" -eq 1 ]; then
   say "[ok] SISRC 已启动：$BASE_URL"
+  if [ "$HOST" = "0.0.0.0" ]; then
+    wsl_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    [ -n "$wsl_ip" ] && say "[ok] Windows 宿主可访问：http://$wsl_ip:$PORT/"
+  fi
 else
   warn "[!] 服务尚未通过健康检查；查看控制台或使用 --log 保留日志"
 fi

@@ -324,6 +324,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	typ := q.Get("type")
+	category := q.Get("category")
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	if limit <= 0 {
@@ -349,14 +350,19 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		// task_id scopes the DSL search to a task's assets (the task detail
 		// "测试资产" search); 0 means the global asset view.
 		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
-		total, err = as.CountDSL(dsl, typ, taskID)
+		total, err = as.CountDSL(dsl, typ, taskID, category)
 		if err == nil && offset < total {
-			assets, err = as.QueryDSL(dsl, typ, taskID, limit, offset)
+			assets, err = as.QueryDSL(dsl, typ, taskID, limit, offset, category)
 		}
 	} else {
 		companyID, _ := strconv.ParseInt(q.Get("company_id"), 10, 64)
 		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
 		switch {
+		case category != "":
+			total, err = as.CountByDiscoveryCategory(category, companyID, taskID)
+			if err == nil && offset < total {
+				assets, err = as.QueryByDiscoveryCategory(category, companyID, taskID, limit, offset)
+			}
 		case companyID > 0:
 			total, err = as.CountByCompany(companyID, typ)
 			if err == nil && offset < total {
@@ -401,7 +407,8 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
 	}
 	var counts map[string]int
 	var err error
-	if taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64); taskID > 0 {
+	taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64)
+	if taskID > 0 {
 		counts, err = as.CountsByTypeForTask(taskID)
 	} else {
 		counts, err = as.CountsByType()
@@ -409,6 +416,11 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if catCounts, cerr := as.CountsByDiscoveryCategory(taskID); cerr == nil {
+		for cat, n := range catCounts {
+			counts[cat] = n
+		}
 	}
 	writeJSON(w, 200, counts)
 }

@@ -255,7 +255,7 @@ harden_file() {
     fi
     if [ ! -f "$HARDENER" ]; then
         HARDEN_STATUS='跳过：缺少 tools/pcln_harden.py'
-        warn "缺少 $HARDENER，跳过 pclntab 加固：$(basename "$file")"
+        warn "缺少 ${HARDENER}，跳过 pclntab 加固：$(basename "$file")"
         return 0
     fi
     printf '    加固 %s\n' "$file"
@@ -383,7 +383,7 @@ build_platform() {
 
     reset_stage_dir "$pkgdir"
     mkdir -p "$pkgdir/bin"
-    step "编译 $label（${goos}/${goarch}）"
+    step "编译 ${label}（${goos}/${goarch}）"
     (cd "$PROJECT_DIR" && build_one "$goos" "$goarch" "$pkgdir/bin/$binname")
     if [ "$HARDEN" -eq 1 ]; then
         harden_file "$pkgdir/bin/$binname"

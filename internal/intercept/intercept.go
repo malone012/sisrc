@@ -313,9 +313,13 @@ const (
 
 // Judge default values.
 const (
-	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "ask"
-	defaultJudgeAskTimeoutSecs   = 300
+	defaultJudgeTimeoutSecs = 15
+	defaultJudgeFailAction  = "ask"
+	// Ask-timeout counts against the worker's wall-clock run budget: a judge-originated
+	// ask waits 5 minutes then denies by default, which consumed ~1/4 of a 20-minute
+	// intent and broke key probes. 90s keeps a real human-decision window while
+	// bounding the waste. User-configured rule timeouts are unaffected.
+	defaultJudgeAskTimeoutSecs   = 90
 	defaultJudgeAskTimeoutAction = "deny"
 )
 

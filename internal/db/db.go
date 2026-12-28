@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dukeimp/sisrc/internal/config"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
-	"github.com/dukeimp/sisrc/internal/config"
 )
 
 //go:embed schema.sql
@@ -227,7 +227,7 @@ type builtinAgent struct {
 	key, name, role, desc string
 	vars                  []promptVar
 	interactiveShell      bool // 建行时的默认交互式 shell 开关；ON CONFLICT 不覆盖用户后续手动开关
-	runSeconds            *int // 建行时的单次 run 墙钟上限(秒)；nil=用种子默认(1200)，0=不限时
+	runSeconds            *int // 建行时的单次 run 墙钟上限(秒)；nil=用列默认(2400)，0=不限时
 }
 
 type promptVar struct{ name, desc, example, source string }
@@ -328,6 +328,9 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
@@ -671,4 +674,70 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// wafBypassPayloadPattern matches the concrete payload shapes used to slip a
+// path-traversal / file-read payload past a WAF:
+//
+//   - Base64-encoded "../" stacked ≥2 (`Li4vLi4v` = `../../`) or Base64 of
+//     `etc/hosts` / `etc/passwd` (`ZXRjLy...`), incl. URL-encoded padding (`%3D%3D`);
+//   - plain or URL/Unicode-encoded traversal (`%2e%2e`, `%252e`, `..%2f`, `%c0%ae`);
+//   - a file-like parameter or `/file/` path carrying a sensitive absolute path
+//     or `../` (e.g. `/file/..../etc/passwd`).
+//
+// Matching is against the whole tool_input JSON, so `..` escapes appear as `..\\`
+// and the backslash branch tolerates repeated backslashes.
+const wafBypassPayloadPattern = `(?i)(?:Li4v){2,}|ZXRjLy(?:aG9zdHM|cGFzc3dk)|(?:\.\./){2,}|(?:\.\.\\+){2,}|%2e%2e|%252e|\.\.%2f|%2f\.\.|%c0%ae|%e0%80%ae|%u002e%u002e|(?:[?&](?:file|path|filename|download|read|include|page|lang|template)=|/file/)[^"'\s]{0,256}(?:/etc/(?:passwd|shadow|hosts)|/proc/self/|\.\.|%2e%2e)`
+
+// wafBypassMethodPattern matches the WAF-evasion method surface rather than a
+// single payload: sqlmap tamper scripts (--tamper / tamper=...), explicit
+// "绕过 WAF / WAF bypass" wording, TLS-fingerprint impersonation clients used to
+// dodge bot protection, and legacy codepage encodings (EBCDIC/IBM500) that exist
+// only for encoding-based evasion.
+const wafBypassMethodPattern = `(?i)--tamper\b|\btamper\s*[=:]|tamper/[\w.-]+\.py|\bcurl[_-]impersonate\b|\bcurl_cffi\b|\b(?:ibm500|cp500|ebcdic)\b|(?:waf|防火墙|防护|安全设备|ids|ips|firewall)[^\n]{0,16}(?:绕过|bypass|规避|evade)|(?:绕过|bypass|evade|规避)[^\n]{0,16}(?:waf|防火墙|防护|安全设备|ids|ips|firewall)`
+
+// seedDefaultInterceptRulesV4 gates WAF-bypass work behind manual approval.
+//
+// Earlier behaviour either paused on a confirmed WAF block (without any bypass
+// path) or left bypass payloads to the skill/prompt layer, where the model could
+// build them on its own. These two built-in rules turn every automatic attempt
+// into an `ask` intercept: the tool call blocks until the operator approves it
+// on the approvals page; on denial or timeout (timeout_action='deny') the call is
+// rejected with the standard "人工审批未通过" message and never executed.
+//
+// Priority 70 sits below the deny rules (80/90/100) so a call that also violates
+// a destructive-action rule is still denied outright. Gated by its own settings
+// flag so DBs that already ran v1–v3 receive the rules once; user edits/deletes
+// after that are never overwritten.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	rules := []struct {
+		name    string
+		pattern string
+		message string
+	}{
+		{
+			name:    "[内置] WAF 绕过：编码/路径穿越载荷",
+			pattern: wafBypassPayloadPattern,
+			message: "检测到 WAF 绕过/路径穿越载荷（Base64 编码路径、URL 编码变形、`%3D` 填充、`./` 前缀、多级 `../` 等）。该操作须经人工审批：操作员批准后才会执行，未批准或审批超时将被拒绝。未获批准不得改用其他写法继续绕过，请降低请求频率并改回已授权的常规测试。",
+		},
+		{
+			name:    "[内置] WAF 绕过：篡改/绕过手法",
+			pattern: wafBypassMethodPattern,
+			message: "检测到 WAF 绕过手法（tamper 篡改脚本、绕过防护关键词、TLS 指纹伪装等）。该操作须经人工审批：操作员批准后才会执行，未批准或审批超时将被拒绝。未获批准不得改用其他写法继续绕过。",
+		},
+	}
+	for _, r := range rules {
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 70, 'tool_input', 'regex', $2, 'ask', $3, true, 300, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+			r.name, r.pattern, r.message,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }

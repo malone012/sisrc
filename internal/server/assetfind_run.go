@@ -158,6 +158,13 @@ func (m *assetFindManager) run(ctx context.Context, jobID string) {
 		defer cancel()
 		_ = pg.UpdateAssetFindProgress(updateCtx, jobID, status, status, done, warnings, runErr.Error(), true)
 	}
+	// Quick (intel-first) mode: OSINT collection -> active detection. Inputs
+	// may be domains or free-form organisation names.
+	if containsAssetFindString(job.Providers, assetFindIntelSentinel) {
+		m.runQuick(ctx, job, accumulator, warnings, progress, fail)
+		return
+	}
+
 	if err := progress("running", "providers", 0, false); err != nil {
 		fail(err)
 		return
@@ -173,6 +180,9 @@ func (m *assetFindManager) run(ctx context.Context, jobID string) {
 
 	for _, target := range job.Targets {
 		for _, providerID := range job.Providers {
+			if providerID == assetFindActiveSentinel {
+				continue
+			}
 			if ctx.Err() != nil {
 				fail(ctx.Err())
 				return
@@ -285,6 +295,34 @@ func (m *assetFindManager) run(ctx context.Context, jobID string) {
 		fail(ctx.Err())
 		return
 	}
+
+	// Full discovery: chain the active detector on the domains we just found,
+	// then merge its ports/endpoints back into this job so the page shows one
+	// combined result set (passive + active).
+	if containsAssetFindString(job.Providers, assetFindActiveSentinel) {
+		if err := progress("running", "active_check", done, false); err != nil {
+			fail(err)
+			return
+		}
+		activeHosts := append([]string(nil), domains...)
+		activeResult, chainWarn := m.runChainedActiveCheck(ctx, jobID, activeHosts)
+		if chainWarn != "" {
+			warnings = assetFindAppendWarning(warnings, chainWarn)
+		}
+		if activeResult != nil {
+			if merged, err := m.mergeActiveResults(ctx, jobID, accumulator, activeResult); err == nil {
+				warnings = assetFindAppendWarning(warnings, fmt.Sprintf("主动检测已合并 %d 条结果", merged))
+			} else {
+				warnings = assetFindAppendWarning(warnings, "主动检测结果合并失败："+err.Error())
+			}
+		}
+		done++
+		if err := progress("running", "active_done", done, false); err != nil {
+			fail(err)
+			return
+		}
+	}
+
 	if err := progress("completed", "completed", done, true); err != nil {
 		fail(err)
 	}

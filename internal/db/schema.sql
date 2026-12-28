@@ -518,6 +518,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     category_id    BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
     description    TEXT NOT NULL,
     goal           TEXT NOT NULL,
+    mode           TEXT NOT NULL DEFAULT 'src',
+    sandbox_isolation BOOLEAN NOT NULL DEFAULT true,
+    sandbox_policy JSONB NOT NULL DEFAULT '{}'::jsonb,
     exploration_id BIGINT NOT NULL UNIQUE
                      REFERENCES explorations(id) ON DELETE RESTRICT,
     status         TEXT NOT NULL DEFAULT 'created'
@@ -550,6 +553,11 @@ CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 -- planner 心跳触发间隔(秒);补旧库。默认 300s(5min)。见 docs/planner-trigger-impl-plan.md
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
+-- 测试场景;补旧库。默认 src(漏洞挖掘)，取值见 internal/scenario。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'src';
+-- 沙箱隔离与蜜罐规避任务级策略快照;补旧库。默认开启，创建时固化，修改总开关不影响存量任务。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sandbox_isolation BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sandbox_policy JSONB NOT NULL DEFAULT '{}'::jsonb;
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、
@@ -920,7 +928,7 @@ CREATE TABLE IF NOT EXISTS agents (
     llm_profile_id    BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     current_prompt_id BIGINT,
     max_turns         INTEGER NOT NULL DEFAULT 0,
-    run_seconds       INTEGER NOT NULL DEFAULT 1200,
+    run_seconds       INTEGER NOT NULL DEFAULT 2400,
     web_search        BOOLEAN NOT NULL DEFAULT false,
     interactive_shell BOOLEAN NOT NULL DEFAULT false,
     wrapup_prompt     TEXT NOT NULL DEFAULT '',
@@ -940,8 +948,15 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_merge_mode   TEXT    NOT NUL
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_max_parallel INTEGER NOT NULL DEFAULT 5;
 -- per-agent LLM 绑定(agent 级默认模型):列自初版即在上方 CREATE 中,此 ALTER 仅为极旧库兜底(幂等)。
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
--- run_seconds 单次 run 墙钟默认 600→1200:只改列默认(影响将来新插入的行),不动旧库存量行。
-ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 1200;
+-- run_seconds 单次 run 墙钟默认 600→1200→2400:只改列默认(影响将来新插入的行)。
+-- 实测 1200s(20分钟)下多数意图在侦察/脚本阶段就被掐断,写回 1–3 条事实、0 漏洞;
+-- 2400s(40分钟)给一条意图走完"侦察→验证→写回"的合理时间。
+ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 2400;
+-- 存量只提升仍然是旧默认值的 worker/planner；用户自定义值不动。一次性标记防重复执行。
+UPDATE agents SET run_seconds = 2400
+ WHERE run_seconds = 1200 AND key IN ('worker','planner')
+   AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'agent_run_budget_v2_applied');
+INSERT INTO settings(key, value) VALUES ('agent_run_budget_v2_applied', 'done') ON CONFLICT DO NOTHING;
 CREATE INDEX IF NOT EXISTS idx_agents_llm_profile ON agents(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_agents_upd ON agents;
 CREATE TRIGGER trg_agents_upd BEFORE UPDATE ON agents
@@ -1599,3 +1614,211 @@ CREATE INDEX IF NOT EXISTS idx_assetfind_items_imported ON assetfind_items(job_i
 DROP TRIGGER IF EXISTS trg_assetfind_items_upd ON assetfind_items;
 CREATE TRIGGER trg_assetfind_items_upd BEFORE UPDATE ON assetfind_items
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ============================================================================
+-- Active asset detection (assetcheck): subdomain enumeration -> port scan ->
+-- endpoint scan. Separate namespace from assetfind_items (passive discovery)
+-- so a detection run never pollutes passive results.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS asset_check_jobs (
+    jid         TEXT PRIMARY KEY,
+    sid         BIGINT NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'running',
+    checks      TEXT[] NOT NULL DEFAULT '{}',
+    targets     TEXT[] NOT NULL DEFAULT '{}',
+    port_mode   TEXT NOT NULL DEFAULT '',
+    phase       TEXT NOT NULL DEFAULT '',
+    total       INT NOT NULL DEFAULT 0,
+    done        INT NOT NULL DEFAULT 0,
+    message     TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    summary     JSONB NOT NULL DEFAULT '{}',
+    started_at  TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_asset_check_jobs_created ON asset_check_jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_asset_check_jobs_sid ON asset_check_jobs(sid);
+
+CREATE TABLE IF NOT EXISTS asset_check_subdomains (
+    id         BIGSERIAL PRIMARY KEY,
+    jid        TEXT NOT NULL REFERENCES asset_check_jobs(jid) ON DELETE CASCADE,
+    host       TEXT NOT NULL,
+    ips        TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT '',
+    scan_at    TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_asset_check_sub UNIQUE(jid, host)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_check_sub_jid ON asset_check_subdomains(jid, host);
+
+CREATE TABLE IF NOT EXISTS asset_check_ports (
+    id          BIGSERIAL PRIMARY KEY,
+    jid         TEXT NOT NULL REFERENCES asset_check_jobs(jid) ON DELETE CASCADE,
+    host        TEXT NOT NULL,
+    port        INT NOT NULL,
+    proto       TEXT NOT NULL DEFAULT 'tcp',
+    service     TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    banner      TEXT NOT NULL DEFAULT '',
+    http_status INT NOT NULL DEFAULT 0,
+    scan_at     TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_asset_check_port UNIQUE(jid, host, port)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_check_ports_jid ON asset_check_ports(jid, host, port);
+
+CREATE TABLE IF NOT EXISTS asset_check_endpoints (
+    id             BIGSERIAL PRIMARY KEY,
+    jid            TEXT NOT NULL REFERENCES asset_check_jobs(jid) ON DELETE CASCADE,
+    host           TEXT NOT NULL,
+    port           INT NOT NULL DEFAULT 0,
+    proto          TEXT NOT NULL DEFAULT '',
+    path           TEXT NOT NULL DEFAULT '',
+    method         TEXT NOT NULL DEFAULT '',
+    source         TEXT NOT NULL DEFAULT '',
+    http_status    INT NOT NULL DEFAULT 0,
+    note           TEXT NOT NULL DEFAULT '',
+    resp_ctype     TEXT NOT NULL DEFAULT '',
+    resp_size      INT NOT NULL DEFAULT 0,
+    resp_truncated INT NOT NULL DEFAULT 0,
+    redirect_to    TEXT NOT NULL DEFAULT '',
+    redirect_status INT NOT NULL DEFAULT 0,
+    rd_size        INT NOT NULL DEFAULT 0,
+    rd_ctype       TEXT NOT NULL DEFAULT '',
+    secrets_json   TEXT NOT NULL DEFAULT '',
+    scan_at        TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_asset_check_ep UNIQUE(jid, host, port, path, method)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_check_ep_jid ON asset_check_endpoints(jid, host, port);
+
+-- 沙箱隔离与蜜罐识别与规避（与 internal/db/sandbox_schema.sql 同步）
+-- 沙箱隔离与蜜罐识别与规避（移植自 ARTEX-Pro v0.3.21 的任务蜜罐端点模型）。
+-- 与「反 AI 蜜罐」的 honeypot_signals 分开：这里记录目标侧蜜罐端点线索、
+-- 精确规避规则关联与操作员处置，按 (task_id, endpoint_key) 去重。
+CREATE TABLE IF NOT EXISTS sandbox_honeypot_endpoints (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    endpoint_key  TEXT NOT NULL,
+    host          TEXT NOT NULL,
+    port          INTEGER NOT NULL,
+    scheme        TEXT NOT NULL,
+    signal        TEXT NOT NULL,
+    confidence    TEXT NOT NULL CHECK (confidence IN ('high','medium','low')),
+    status        TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending','isolated','avoided','dismissed')),
+    rule_id       TEXT NOT NULL DEFAULT '',
+    rule_kind     TEXT NOT NULL DEFAULT '',
+    rule_pattern  TEXT NOT NULL DEFAULT '',
+    intent_id     BIGINT,
+    evidence      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, endpoint_key)
+);
+CREATE INDEX IF NOT EXISTS idx_sandbox_honeypot_task ON sandbox_honeypot_endpoints(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sandbox_honeypot_status ON sandbox_honeypot_endpoints(task_id, status);
+
+CREATE TABLE IF NOT EXISTS sandbox_honeypot_events (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    endpoint_key  TEXT NOT NULL DEFAULT '',
+    signal        TEXT NOT NULL,
+    confidence    TEXT NOT NULL DEFAULT '',
+    action        TEXT NOT NULL,
+    detail        TEXT NOT NULL DEFAULT '',
+    rule_id       TEXT NOT NULL DEFAULT '',
+    evidence      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sandbox_honeypot_events_task ON sandbox_honeypot_events(task_id, id DESC);
+
+-- =====================================================================
+-- ARTEX-Pro v0.3.21 能力对齐：安全事件、蜜罐评估、候选审核、Token 上限、
+-- 报告恢复、共享 todolist、沙箱占用与暂停联动（幂等建表/补列）。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS task_security_events (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   BIGINT,
+    category    TEXT NOT NULL,
+    severity    TEXT NOT NULL DEFAULT 'info',
+    detail      TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_security_events_task ON task_security_events(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS honeypot_llm_evaluations (
+    id                BIGSERIAL PRIMARY KEY,
+    task_id           BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    endpoint_key      TEXT NOT NULL,
+    verdict           TEXT NOT NULL CHECK (verdict IN ('confirmed_honeypot','suspected','inconclusive','needs_verification')),
+    confidence        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    reason            TEXT NOT NULL DEFAULT '',
+    evidence_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_honeypot_llm_eval_task ON honeypot_llm_evaluations(task_id, endpoint_key, id DESC);
+
+CREATE TABLE IF NOT EXISTS honeypot_judgment_learning (
+    endpoint_key   TEXT PRIMARY KEY,
+    verdict        TEXT NOT NULL,
+    source_task_id BIGINT,
+    hits           INTEGER NOT NULL DEFAULT 1,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS honeypot_feature_snapshots (
+    id           BIGSERIAL PRIMARY KEY,
+    task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    endpoint_key TEXT NOT NULL DEFAULT '',
+    features     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_honeypot_feature_snap_task ON honeypot_feature_snapshots(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS finding_candidates (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   BIGINT,
+    asset_id    BIGINT,
+    title       TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    severity    TEXT NOT NULL DEFAULT 'medium',
+    evidence    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','merged','rejected')),
+    merged_into BIGINT,
+    review_note TEXT NOT NULL DEFAULT '',
+    reviewed_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_candidates_task ON finding_candidates(task_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS finding_report_recoveries (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')),
+    reason     TEXT NOT NULL DEFAULT '',
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_report_recoveries_task ON finding_report_recoveries(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS planner_todolists (
+    task_id    BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    items      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_limit INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_used BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sandbox_occupied BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS report_paused BOOLEAN NOT NULL DEFAULT false;

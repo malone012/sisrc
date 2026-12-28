@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/dukeimp/sisrc/internal/scenario"
 )
 
 // Task is a row in the task registry (1:1 with an exploration).
@@ -19,6 +22,13 @@ type Task struct {
 	PinnedAt      *time.Time `json:"pinned_at,omitempty"`
 	Description   string     `json:"description"`
 	Goal          string     `json:"goal"`
+	Mode          string     `json:"mode"` // 测试场景: src | pentest | intranet | audit | highrisk | mobile | ai
+	SandboxIsolation bool    `json:"sandbox_isolation"` // 沙箱隔离与蜜罐规避：创建时固化的任务级开关
+	SandboxPolicy    string  `json:"sandbox_policy"`    // 创建时固化的沙箱策略 JSON（见 internal/sandbox）
+	SandboxOccupied  bool    `json:"sandbox_occupied"`  // 沙箱 Runner 占用中
+	TokenLimit       int     `json:"token_limit"`       // 任务累计 Token 上限；0=不限
+	TokenUsed        int64   `json:"token_used"`        // 任务累计已用 Token
+	ReportPaused     bool    `json:"report_paused"`     // 任务暂停时自动撰写报告同步暂停
 	ExplorationID int64      `json:"exploration_id"`
 	Status        string     `json:"status"`
 	Paused        bool       `json:"paused"`
@@ -80,9 +90,10 @@ func IsTerminal(status string) bool {
 // CreateTask creates an exploration + task in one transaction and returns the task.
 // timeoutSeconds is the task-level wall-clock budget (0 = 不限时); deadline_at is
 // stamped later at first real run (see engine), not here.
-// MinPlanHeartbeatSeconds 是 planner 心跳间隔的下限 = 默认 = 10min。
-// 低于它(含缺省 0 / 负值 / 误配的小值)一律抬到 10min，防止把 planner 打爆。
-const MinPlanHeartbeatSeconds = 600
+// MinPlanHeartbeatSeconds 是 planner 心跳间隔的下限 = 默认 = 2min。
+// 低于它(含缺省 0 / 负值 / 误配的小值)一律抬到 2min：实测 10min 下限会让任务在
+// planner 单轮耗时较长时静默停滞，2min 仍能防打爆但可及时兜底重启探索。
+const MinPlanHeartbeatSeconds = 120
 
 // MaxTaskSourceCount bounds the amount of live inherited context one task can
 // pull into every planner/main-agent prompt. Inheritance is intentionally direct
@@ -147,6 +158,9 @@ func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSe
 // with the task/exploration row.
 type TaskCreateOptions struct {
 	Name                 string // 可选任务名称;空=未命名
+	Mode                 string // 测试场景;空=src
+	SandboxIsolation     *bool  // 沙箱隔离;nil=按全局策略默认开启
+	SandboxPolicy        string // 创建时固化的沙箱策略 JSON;空=使用全局默认策略
 	CategoryID           *int64
 	SourceTaskIDs        []int64
 	CompanyIDs           []int64
@@ -229,7 +243,8 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	t := &Task{
 		Name: opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
-		Description: description, Goal: goal, ExplorationID: expID,
+		Description: description, Goal: goal, Mode: string(scenario.Parse(opts.Mode)), ExplorationID: expID,
+		SandboxIsolation: true, SandboxPolicy: strings.TrimSpace(opts.SandboxPolicy),
 		LLMProfileID: active, ActiveLLMProfileID: active,
 		LLMProfileIDs:  append([]int64(nil), opts.LLMProfileIDs...),
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
@@ -238,10 +253,16 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CoverageEnabled: coverageEnabled,
 		RunWindow:       window,
 	}
+	if opts.SandboxIsolation != nil {
+		t.SandboxIsolation = *opts.SandboxIsolation
+	}
+	if t.SandboxPolicy == "" {
+		t.SandboxPolicy = "{}"
+	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, cyberspace_provider_ids)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10::text[])
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.CyberspaceProviderIDs).
+INSERT INTO tasks(name, category_id, description, goal, mode, sandbox_isolation, sandbox_policy, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, cyberspace_provider_ids)
+VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$9,$10,$11,$12,$13::text[])
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, t.Mode, t.SandboxIsolation, t.SandboxPolicy, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.CyberspaceProviderIDs).
 		Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -425,14 +446,15 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, run_window, run_window_revision`
+description, goal, COALESCE(mode,'src'), COALESCE(sandbox_isolation,true), COALESCE(sandbox_policy,'{}'::jsonb)::text, COALESCE(sandbox_occupied,false), COALESCE(token_limit,0), COALESCE(token_used,0), COALESCE(report_paused,false), exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, run_window, run_window_revision`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var window []byte
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &window, &t.RunWindowRevision); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.Mode, &t.SandboxIsolation, &t.SandboxPolicy, &t.SandboxOccupied, &t.TokenLimit, &t.TokenUsed, &t.ReportPaused, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &window, &t.RunWindowRevision); err != nil {
 		return nil, err
 	}
+	t.Mode = string(scenario.Parse(t.Mode))
 	var err error
 	t.RunWindow, err = decodeTaskRunWindow(window)
 	if err != nil {
@@ -477,22 +499,34 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 
 // TaskPatch updates task list metadata without changing execution state.
 type TaskPatch struct {
-	Name   *string
-	Pinned *bool
+	Name             *string
+	Mode             *string
+	Pinned           *bool
+	SandboxIsolation *bool
 }
 
-// UpdateTask applies a partial task name/pin mutation and returns the updated row.
+// UpdateTask applies a partial task name/mode/pin/sandbox mutation and returns the updated row.
 // Re-pinning an already pinned task preserves its original position.
 func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
+	mode := ""
+	if patch.Mode != nil {
+		mode = string(scenario.Parse(*patch.Mode))
+	}
+	sandboxIsolation := true
+	if patch.SandboxIsolation != nil {
+		sandboxIsolation = *patch.SandboxIsolation
+	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
+	mode = CASE WHEN $5::boolean THEN $6 ELSE mode END,
+	sandbox_isolation = CASE WHEN $7::boolean THEN $8 ELSE sandbox_isolation END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
 		WHEN $4::boolean THEN COALESCE(pinned_at, now())
 		ELSE NULL
 	END
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Mode != nil, mode, patch.SandboxIsolation != nil, sandboxIsolation))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

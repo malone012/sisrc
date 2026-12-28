@@ -15,10 +15,10 @@ import (
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/dukeimp/sisrc/internal/agent"
 	"github.com/dukeimp/sisrc/internal/db"
 	"github.com/dukeimp/sisrc/internal/intercept"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // isFKViolation reports whether err is a Postgres foreign-key violation (SQLSTATE
@@ -1045,7 +1045,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 // (低于 600 一律抬到 600);这里再兜一次底,防内存态异常值。
 func plannerHeartbeatInterval(t *Task) time.Duration {
 	sec := t.PlanHeartbeatSeconds
-	if sec < db.MinPlanHeartbeatSeconds { // 下限=默认=600(10min)
+	if sec < db.MinPlanHeartbeatSeconds { // 下限=默认=120(2min)
 		sec = db.MinPlanHeartbeatSeconds
 	}
 	return time.Duration(sec) * time.Second
@@ -1132,6 +1132,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.touch(t.ID)
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+		ectx = agent.WithScenario(ectx, taskScenario(t))
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
@@ -1159,6 +1160,17 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case met:
 			if err != nil || ectx.Err() != nil || e.IsPaused(t.ID) || e.IsDeleting(t.ID) {
 				log.Printf("[planner] task %s 已暂停或取消，忽略本轮目标达成结果", t.ID)
+				return
+			}
+			// Hard completion guard: a task with zero confirmed findings, or with
+			// queued/in-flight intents still left, must not be declared done.
+			if blocker, gerr := agent.GoalCompletionBlocker(t.Store); gerr != nil {
+				log.Printf("[planner] task %s 目标达成校验失败: %v", t.ID, gerr)
+				return
+			} else if blocker != "" {
+				log.Printf("[planner] task %s 忽略本轮目标达成判定：%s", t.ID, blocker)
+				e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+					Summary: "目标达成判定未通过服务端校验，任务继续：" + blocker})
 				return
 			}
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
@@ -1265,6 +1277,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
+	ectx = agent.WithScenario(ectx, taskScenario(t))
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
@@ -1329,7 +1342,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				}
 				detectionNoted.Do(func() {
 					e.noteWAFRisk(t, iid, tool, signal)
-					if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护。确认实际封禁前不要暂停整项任务。"); err != nil {
+					if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护——绕过 WAF 的载荷与手法须经人工审批，未获批准或审批超时会被拒绝。确认实际封禁前不要暂停整项任务。"); err != nil {
 						log.Printf("[waf-risk] task %s intent #%d: 写入降噪提示失败: %v", t.ID, iid, err)
 					}
 				})

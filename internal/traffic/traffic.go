@@ -414,6 +414,9 @@ func (s *sink) Response(f *mproxy.Flow) {
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	if err != nil {
+		s.t.recordError(f, err)
+	}
 	s.t.observeError(f, err)
 	s.t.maybePassthrough(f, err)
 }
@@ -444,6 +447,80 @@ func proxyCausedErr(err error) bool {
 		}
 	}
 	return false
+}
+
+// recordError persists a proxy-level failure (no HTTP response was obtained) as
+// an unreachable exchange (status=0) so it still shows up in 流量记录 and the
+// timeline instead of disappearing silently when a tool or the proxy fails.
+func (t *Traffic) recordError(f *mproxy.Flow, cause error) {
+	if f == nil || f.Request == nil || f.Request.URL == nil || cause == nil {
+		return
+	}
+	u := f.Request.URL
+	host := u.Hostname()
+	if host == "" {
+		return
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	method := f.Request.Method
+	if method == "" {
+		method = "CONNECT"
+	}
+	tmpl := db.TemplatePath(u.EscapedPath())
+	n := t.seq.Add(1)
+	now := time.Now()
+	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	url := u.String()
+	reqHead := fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", requestHeaderLines(f.Request))
+	errText := cause.Error()
+	if len(errText) > 2000 {
+		errText = errText[:2000]
+	}
+	respHead := "ERROR " + errText
+	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
+
+	tx, err := t.db.Begin()
+	if err != nil {
+		log.Printf("[traffic] 记录失败请求 %s 失败（开启事务）：%v", url, err)
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,0,'',?,0,'')`,
+		id, now.Unix(), host, method, tmpl, url, len(f.Request.Body))
+	if err != nil {
+		log.Printf("[traffic] 记录失败请求 %s 失败（写索引）：%v", url, err)
+		return
+	}
+	rowid, err := res.LastInsertId()
+	if err != nil {
+		log.Printf("[traffic] 记录失败请求 %s 失败（取 rowid）：%v", url, err)
+		return
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,?,?,?,?,NULL,NULL)`,
+		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead); err != nil {
+		log.Printf("[traffic] 记录失败请求 %s 失败（写正文）：%v", url, err)
+		return
+	}
+	if reqB.hash != "" {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, reqB.hash, id); err != nil {
+			log.Printf("[traffic] 记录失败请求 %s 失败（登记 blob）：%v", url, err)
+			return
+		}
+	}
+	if t.fts {
+		idx := strings.Join([]string{url, reqHead, reqB.index, respHead}, "\n")
+		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
+			log.Printf("[traffic] 记录失败请求 %s 失败（写全文索引）：%v", url, err)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[traffic] 记录失败请求 %s 失败（提交）：%v", url, err)
+	}
 }
 
 // record persists one exchange entirely in SQLite: metadata, bodies and the

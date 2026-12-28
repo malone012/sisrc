@@ -11,11 +11,12 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/dukeimp/sisrc/internal/intercept"
 	"github.com/Autumn-27/norma/hook"
+	"github.com/dukeimp/sisrc/internal/intercept"
 )
 
 // AuditEntry records one gated tool call.
@@ -59,6 +60,13 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
 	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
 	// applyIntercept below. Other tools record an empty command.
+	g.record(ev.ToolName, "allow", "", commandForEvent(ev))
+	return g.applyIntercept(ctx, ev)
+}
+
+// commandForEvent extracts the shell-command surface for the audit log and for
+// read-only auto-allow decisions: Bash + the interactive-shell tools.
+func commandForEvent(ev hook.Event) string {
 	var cmd string
 	switch ev.ToolName {
 	case "Bash", "shell_open":
@@ -74,8 +82,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	return cmd
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
@@ -89,6 +96,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
+	cmd := commandForEvent(ev)
 	if !matched {
 		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 		// or unwired, keep current behavior and allow.
@@ -108,6 +116,15 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
 		return hook.Result{}
 	case "ask":
+		// 模型 judge 转人工的只读动作不占用 worker 的墙钟预算：5 分钟审批超时
+		// 后按 deny 处理，实测会让 20 分钟的一次意图白耗 1/4 且关键探测被打断。
+		// 只对 judge 产生的 ask（RuleID==0）自动放行；用户配置的规则 ask 必须
+		// 始终经人工决策，不被此处绕过。内置的 deny 规则在 Match 阶段已短路，
+		// 不受影响。
+		if dec.RuleID == 0 && judgeAskReadOnly(ev.ToolName, cmd) {
+			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+			return hook.Result{}
+		}
 		// If the worker context is already cancelled (task stopped / killed), block
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
@@ -121,6 +138,80 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+// judgeAskReadOnly reports whether a judge-originated "ask" is a read-only
+// action that can be auto-allowed. Deliberately conservative:
+//   - non-shell read tools (graph/traffic/asset readers) are safe by contract;
+//   - shell commands are auto-allowed only when they match an explicit read-only
+//     command shape AND contain no write/destructive/HTTP-write marker.
+//
+// Anything uncertain (python scripts, Write/Edit, shell redirects, etc.) still
+// goes to human approval.
+func judgeAskReadOnly(tool, command string) bool {
+	if tool == "" {
+		return false
+	}
+	switch tool {
+	case "Read", "Grep", "Glob", "WebFetch", "WebSearch", "node_detail", "get_worker_trace",
+		"list_worker_traces", "get_task_node_detail", "traffic_search", "traffic_get", "traffic_blob":
+		return true
+	}
+	if strings.HasPrefix(tool, "list_") || strings.HasPrefix(tool, "get_") || strings.HasPrefix(tool, "search_") {
+		return true
+	}
+	if tool != "Bash" && tool != "shell_open" && tool != "shell_send" {
+		return false
+	}
+	cmd := strings.TrimSpace(command)
+	if cmd == "" {
+		return false
+	}
+	// Split on shell separators so a composed read-only pipeline (curl | head)
+	// can be recognised, while every segment must independently pass the checks.
+	segments := strings.FieldsFunc(cmd, func(r rune) bool {
+		return r == ';' || r == '|' || r == '&'
+	})
+	readOnly := []string{"curl", "curl.exe", "head", "get-content", "select-string", "which",
+		"env", "type", "echo", "cat", "ls", "dir", "grep", "findstr"}
+	checked := 0
+	for _, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		checked++
+		lower := strings.ToLower(seg)
+		// Any of these markers means this segment can have side effects.
+		for _, bad := range []string{
+			">", "-xpost", "-x put", "-xpatch", "-xdelete", "--data", "--upload-file",
+			" -d ", "-d'", "-d\"", "rm ", "del ", "remove-item", "set-content", "out-file",
+			"new-item", "mkdir", "curl -t", "wget --post", "python", "python3", "pip ",
+			"npm ", "go ", "git ",
+		} {
+			if strings.Contains(lower, bad) {
+				return false
+			}
+		}
+		// curl -o writes a file: allow only into task/artifact working dirs.
+		if strings.Contains(lower, "-o ") || strings.Contains(lower, "--output") {
+			if !strings.Contains(lower, "data/tasks/") && !strings.Contains(lower, `data\tasks\`) &&
+				!strings.Contains(lower, "case/artifacts/") && !strings.Contains(lower, `case\artifacts\`) {
+				return false
+			}
+		}
+		matched := false
+		for _, prefix := range readOnly {
+			if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return checked > 0
 }
 
 // systemBlockMessage frames an intercept block as an SISRC platform-governance

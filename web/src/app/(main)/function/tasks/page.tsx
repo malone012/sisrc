@@ -121,6 +121,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { scenarioDesc, scenarioLabel, TASK_SCENARIOS } from "@/lib/scenario";
+import { sandboxApi } from "@/lib/sandbox-api";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   AssetInterceptRuleInput,
@@ -134,6 +136,7 @@ import type {
   TaskArchive,
   TaskArchiveState,
   TaskCategory,
+  TaskScenario,
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -312,6 +315,7 @@ export default function TasksPage() {
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
+  const [onlyOccupied, setOnlyOccupied] = React.useState(false);
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     TASK_SORT_PREFERENCE_KEY,
@@ -359,6 +363,7 @@ export default function TasksPage() {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
+      if (onlyOccupied && !t.sandbox_occupied) return false;
       if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
       if (
         categoryFilter !== "all" &&
@@ -375,7 +380,7 @@ export default function TasksPage() {
         t.id.toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  }, [tasks, query, statusFilter, categoryFilter, onlyOccupied]);
 
   const sortNowSec = sortField === "duration" ? nowSec : 0;
   const ordered = React.useMemo(() => {
@@ -839,6 +844,14 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+              <Button
+                size="sm"
+                variant={onlyOccupied ? "secondary" : "outline"}
+                onClick={() => setOnlyOccupied((v) => !v)}
+                title="仅显示占用沙箱 Runner 的任务（跨页筛选）"
+              >
+                仅看占用沙箱
+              </Button>
               <span className="text-muted-foreground text-xs tabular-nums">
                 {filtered.length}/{tasks.length} 条
               </span>
@@ -1194,6 +1207,19 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="font-medium">
         <div className="flex max-w-xs items-center gap-2">
           <TaskNameEditor task={task} onRename={onRename} />
+          <Badge variant="outline" className="shrink-0 text-[10px]" title={scenarioDesc(task.mode)}>
+            {scenarioLabel(task.mode)}
+          </Badge>
+          {task.sandbox_isolation && (
+            <Badge variant="secondary" className="shrink-0 text-[10px]" title="沙箱隔离与蜜罐规避（创建时固化）">
+              隔离
+            </Badge>
+          )}
+          {task.sandbox_occupied && (
+            <Badge variant="destructive" className="shrink-0 text-[10px]" title="沙箱 Runner 占用中">
+              占用中
+            </Badge>
+          )}
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
         </div>
@@ -1226,9 +1252,7 @@ const TaskRow = React.memo(function TaskRow({
           const f = task.findings;
           const total = f ? f.critical + f.high + f.medium + f.low : 0;
           if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
-          const seg = (n: number, cls: string) => (
-            <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>
-          );
+          const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
           return (
             <span className="font-medium whitespace-nowrap" title="严重 / 高 / 中 / 低">
               {seg(f.critical, "text-rose-600 dark:text-rose-400")}
@@ -2411,7 +2435,9 @@ function SourceTaskPicker({
             const label = task ? taskLabel(task) : "未知任务";
             return (
               <ComboboxChip key={taskID} className="max-w-[18rem]" title={`#${taskID} · ${label}`}>
-                <span className="truncate">#{taskID} · {label}</span>
+                <span className="truncate">
+                  #{taskID} · {label}
+                </span>
               </ComboboxChip>
             );
           })}
@@ -2919,7 +2945,10 @@ function CategoryManagementSheet({
             分类管理
           </Button>
         </SheetTrigger>
-        <SheetContent centered className="grid h-[min(48rem,90dvh)] w-full grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem] sm:max-w-[48rem]">
+        <SheetContent
+          centered
+          className="grid h-[min(48rem,90dvh)] w-full grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem] sm:max-w-[48rem]"
+        >
           <SheetHeader className="border-b px-6 py-5">
             <SheetTitle>任务分类管理</SheetTitle>
             <SheetDescription>分类用于任务筛选与归档；修改不会影响任务执行，删除后任务会移入未分类。</SheetDescription>
@@ -3093,6 +3122,9 @@ function CreateTaskSheet({
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [description, setDescription] = React.useState("");
   const [goal, setGoal] = React.useState("");
+  const [mode, setMode] = React.useState<TaskScenario>("src");
+  const [sandboxIsolation, setSandboxIsolation] = React.useState(true);
+  const [sandboxEnabled, setSandboxEnabled] = React.useState(true);
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -3131,6 +3163,24 @@ function CreateTaskSheet({
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    sandboxApi
+      .getPolicy()
+      .then((res) => {
+        if (!active) return;
+        setSandboxEnabled(res.policy.enabled);
+        setSandboxIsolation(res.policy.enabled);
+      })
+      .catch(() => {
+        if (active) setSandboxIsolation(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -3209,6 +3259,8 @@ function CreateTaskSheet({
         categoryId: categoryID,
         description: description.trim(),
         goal: goal.trim(),
+        mode,
+        sandboxIsolation,
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
@@ -3216,7 +3268,10 @@ function CreateTaskSheet({
         cyberspaceSearchEnabled: redTeamSpecialEnabled,
         cyberspaceAuthorizationConfirmed: redTeamSpecialEnabled && cyberspaceAuthorizationConfirmed,
         cyberspaceAuthorizationScopes: redTeamSpecialEnabled
-          ? cyberspaceAuthorizationScopes.split(/\r?\n/).map((scope) => scope.trim()).filter(Boolean)
+          ? cyberspaceAuthorizationScopes
+              .split(/\r?\n/)
+              .map((scope) => scope.trim())
+              .filter(Boolean)
           : [],
         timeoutSeconds: timeoutSec,
         seedFirstIntent,
@@ -3232,6 +3287,7 @@ function CreateTaskSheet({
       setCategoryID(undefined);
       setDescription("");
       setGoal("");
+      setMode("src");
       setSelectedTemplateID(null);
       setSourceTaskIDs([]);
       setCompanyIDs([]);
@@ -3279,11 +3335,7 @@ function CreateTaskSheet({
         </Button>
       </SheetTrigger>
       {/* 居中对话框使用 90dvh 高度，头/脚固定，中间字段区独立滚动。 */}
-      <SheetContent
-        ref={sheetContentRef}
-        centered
-        className="h-[90dvh] w-full gap-0 p-0 sm:w-[45vw] sm:max-w-[45vw]"
-      >
+      <SheetContent ref={sheetContentRef} centered className="h-[90dvh] w-full gap-0 p-0 sm:w-[45vw] sm:max-w-[45vw]">
         <SheetHeader className="border-b p-6">
           <SheetTitle>新建任务</SheetTitle>
           <SheetDescription>填写测试对象与目标，高级参数可按需展开。</SheetDescription>
@@ -3362,12 +3414,60 @@ function CreateTaskSheet({
                 </span>
               </div>
             </div>
+            <Field>
+              <FieldLabel>测试场景</FieldLabel>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {TASK_SCENARIOS.map((item) => {
+                  const selected = item.mode === mode;
+                  return (
+                    <button
+                      key={item.mode}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={creating}
+                      onClick={() => setMode(item.mode)}
+                      className={cn(
+                        "rounded-md border px-3 py-2 text-left text-sm transition-colors",
+                        selected ? "border-primary bg-primary/10 text-foreground" : "hover:bg-accent/60",
+                      )}
+                    >
+                      <span className="block font-medium">{item.label}</span>
+                      <span className="text-muted-foreground block font-mono text-[10px]">{item.mode}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <FieldDescription>
+                {scenarioDesc(mode)}。场景决定 worker / planner
+                的工具集与运行时策略（例如源码审计会开放完整文件检索工具并关闭 WAF 探测），不改写提示词。
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel>沙箱隔离与蜜罐规避</FieldLabel>
+              <div className="flex items-center justify-between rounded-md border p-3">
+                <div>
+                  <span className="block text-sm font-medium">为此任务开启沙箱隔离</span>
+                  <span className="text-muted-foreground block text-xs">
+                    创建时固化策略；出口按固定线索识别目标侧蜜罐，高置信度自动精确规避端点并阻断关联意图。
+                    {!sandboxEnabled && " 全局总开关已关闭，无法开启。"}
+                  </span>
+                </div>
+                <Switch
+                  checked={sandboxIsolation}
+                  onCheckedChange={setSandboxIsolation}
+                  disabled={creating || !sandboxEnabled}
+                />
+              </div>
+            </Field>
             <div className="grid gap-2">
               <Label htmlFor="goal">目标</Label>
               <Textarea
                 id="goal"
                 className="min-h-32"
-                placeholder="要达成什么，例如：拿下后台管理权限、获取服务器权限"
+                placeholder={
+                  TASK_SCENARIOS.find((item) => item.mode === mode)?.goalPlaceholder ??
+                  "要达成什么，例如：拿下后台管理权限、获取服务器权限"
+                }
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
               />
@@ -3420,7 +3520,8 @@ function CreateTaskSheet({
             <FieldSet className="gap-3">
               <FieldLegend variant="label">红队专项</FieldLegend>
               <FieldDescription className="text-destructive">
-                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
+                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM
+                Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
               </FieldDescription>
               <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
                 <Checkbox
@@ -3433,7 +3534,7 @@ function CreateTaskSheet({
                     if (!enabled) setCyberspaceProviderIDs([]);
                   }}
                 />
-                网络空间搜索引擎（实验功能）
+                空间引擎
               </label>
               {redTeamSpecialEnabled && (
                 <div className="grid gap-3 rounded-md border p-3">
@@ -3449,7 +3550,8 @@ function CreateTaskSheet({
                       className="font-mono text-sm"
                     />
                     <FieldDescription>
-                      每行一项，仅填写已获授权的域名、IP 或 CIDR。范围必须覆盖描述或目标中的起始域名/IP；CDN、WAF 和共享入口地址只作为关联信息。
+                      每行一项，仅填写已获授权的域名、IP 或 CIDR。范围必须覆盖描述或目标中的起始域名/IP；CDN、WAF
+                      和共享入口地址只作为关联信息。
                     </FieldDescription>
                   </div>
                   <label htmlFor="task-cyberspace-authorization-confirmed" className="flex items-start gap-2 text-sm">
@@ -3460,7 +3562,8 @@ function CreateTaskSheet({
                       onCheckedChange={(checked) => setCyberspaceAuthorizationConfirmed(checked === true)}
                     />
                     <span>
-                      我确认以上范围已获授权，允许 SISRC 自动测试范围内归属明确的资产；归属证据不足的疑似资产需人工确认。
+                      我确认以上范围已获授权，允许 SISRC
+                      自动测试范围内归属明确的资产；归属证据不足的疑似资产需人工确认。
                     </span>
                   </label>
                 </div>

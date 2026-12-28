@@ -14,6 +14,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/dukeimp/sisrc/internal/db"
+	"github.com/dukeimp/sisrc/internal/scenario"
 )
 
 const (
@@ -223,6 +224,11 @@ func executeWAFW00F(parent context.Context, target string, timeoutSeconds int) (
 // semantics just to make wafw00f fit.
 func (t *ToolSet) preflightWAFW00F(ctx context.Context, intent *db.Node, emit func(db.Activity)) bool {
 	if emit == nil || !RunInfoFrom(ctx).NetworkRestricted {
+		return false
+	}
+	// 源码审计场景以源码分析为主，WAF 探测不属于该场景的挖洞主线；
+	// 与工具集裁剪保持一致，避免预检绕开场景限制。
+	if t.Scenario() == scenario.ModeAudit {
 		return false
 	}
 	detected := false

@@ -2,6 +2,7 @@
 // Derived from the functional spec (section 7: 关键数据形状).
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
+export type TaskScenario = "src" | "pentest" | "intranet" | "audit" | "highrisk" | "mobile" | "ai";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface TaskRunWindow {
@@ -20,6 +21,12 @@ export interface Task {
   pinned_at?: string | null;
   description: string;
   goal: string;
+  mode?: TaskScenario; // 测试场景；默认 src
+  sandbox_isolation?: boolean; // 沙箱隔离与蜜罐规避（创建时固化；默认 true）
+  sandbox_occupied?: boolean; // 沙箱 Runner 占用中
+  token_limit?: number; // 任务累计 Token 上限；0=不限
+  token_used?: number; // 任务累计已用 Token
+  report_paused?: boolean; // 任务暂停时报告撰写同步暂停
   status: TaskStatus;
   created_at: string;
   created_unix?: number; // created_at as unix seconds (run-duration calc)

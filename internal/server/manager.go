@@ -21,6 +21,7 @@ import (
 	"github.com/dukeimp/sisrc/internal/enrich"
 	"github.com/dukeimp/sisrc/internal/guard"
 	"github.com/dukeimp/sisrc/internal/intercept"
+	"github.com/dukeimp/sisrc/internal/scenario"
 	"github.com/dukeimp/sisrc/internal/traffic"
 )
 
@@ -36,6 +37,12 @@ type Task struct {
 	PinnedAt     int64  `json:"pinned_at,omitempty"`
 	Description  string `json:"description"`
 	Goal         string `json:"goal"`
+	Mode         string `json:"mode"` // 测试场景: src | pentest | intranet | audit | highrisk | mobile | ai
+	SandboxIsolation bool `json:"sandbox_isolation"` // 沙箱隔离与蜜罐规避：创建时固化
+	SandboxOccupied  bool `json:"sandbox_occupied"`  // 沙箱 Runner 占用中
+	TokenLimit       int  `json:"token_limit"`       // 任务累计 Token 上限；0=不限
+	TokenUsed        int64 `json:"token_used"`       // 任务累计已用 Token
+	ReportPaused     bool `json:"report_paused"`     // 暂停时自动撰写报告同步暂停
 	CreatedAt    int64  `json:"created_at"`
 	CompletedAt  int64  `json:"completed_at,omitempty"` // 进入终态的 unix 秒;0=未完成
 	Paused       bool   `json:"paused"`
@@ -83,6 +90,7 @@ type Task struct {
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
 	Name          string
+	Mode          string
 	PinnedAt      int64
 	Status        string
 	Paused        bool
@@ -110,6 +118,7 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
 		Name:          t.Name,
+		Mode:          t.Mode,
 		PinnedAt:      t.PinnedAt,
 		Status:        t.Status,
 		Paused:        t.Paused,
@@ -134,6 +143,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	state := t.lifecycleSnapshotLocked()
 	update(&state)
 	t.Name = state.Name
+	t.Mode = state.Mode
 	t.PinnedAt = state.PinnedAt
 	t.Status = state.Status
 	t.Paused = state.Paused
@@ -240,7 +250,7 @@ type Manager struct {
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
-	trafficOn   bool // 流量捕获开关（新数据库默认开；旧库未配置时默认关）
+	trafficOn   bool // 流量捕获常开：不提供关闭开关，所有 Agent 流量均经记录代理落库
 	llmRecOn    bool // LLM 录制开关（默认关；settings.llm_record）
 	// 联网搜索开关与来源（新数据库默认开；旧库未配置时默认关）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
 	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
@@ -416,9 +426,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}()
 		}
 	}
-	// Asset auto-completion engine (§5): HTTP probes routed through the recording
-	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
-	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
+	// 流量捕获常开：不提供关闭开关。旧库里若存过 false，这里直接纠正并回写。
+	m.trafficOn = true
+	_ = pg.SetBool(settingTrafficCapture, true)
 	// LLM 录制开关（默认关）。录制器每次调用时读取此标志。
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
 	// New databases seed web search on with DDGS; existing databases preserve the
@@ -456,27 +466,21 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	return m, nil
 }
 
-// TrafficEnabled reports whether traffic capture is on. When off, no proxy/traffic
-// tools/prompt are injected into agents (nothing is recorded).
+// TrafficEnabled reports whether traffic capture is on. 流量捕获常开，不再提供关闭入口。
 func (m *Manager) TrafficEnabled() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.trafficOn
+	return true
 }
 
-// SetTrafficEnabled persists and applies the traffic-capture toggle. Callers must
-// rebuild the agents (applyLLM) afterwards so the new proxy/tools/prompt take hold.
+// SetTrafficEnabled 保留方法仅为兼容旧调用/测试：无论传入什么，流量捕获都保持开启。
 func (m *Manager) SetTrafficEnabled(on bool) error {
-	if err := m.pg.SetBool(settingTrafficCapture, on); err != nil {
+	_ = on
+	if err := m.pg.SetBool(settingTrafficCapture, true); err != nil {
 		return err
 	}
 	m.mu.Lock()
-	m.trafficOn = on
+	m.trafficOn = true
 	m.mu.Unlock()
-	// Inject (on) or strip (off) the recording proxy + CA on the browser MCP so
-	// Playwright routes through the MITM. Must run after the flag flip above, since
-	// ProxyAddr/ProxyCACert honor it. putSettings rebuilds agents next (applyLLM),
-	// which re-spawns the MCP with the new args/env.
+	// Make sure the browser MCP routes through the MITM.
 	m.syncBrowserMCPProxy()
 	return nil
 }
@@ -884,7 +888,9 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		Name:       pt.Name,
 		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
-		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
+		Description: pt.Description, Goal: pt.Goal, Mode: string(scenario.Parse(pt.Mode)), SandboxIsolation: pt.SandboxIsolation,
+		SandboxOccupied: pt.SandboxOccupied, TokenLimit: pt.TokenLimit, TokenUsed: pt.TokenUsed, ReportPaused: pt.ReportPaused,
+		CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
@@ -922,6 +928,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	}
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
+		state.Mode = updated.Mode
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
 	})
 	return task, nil

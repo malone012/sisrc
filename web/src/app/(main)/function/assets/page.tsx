@@ -3,6 +3,8 @@
 import * as React from "react";
 
 import {
+  AppWindowIcon,
+  BadgeCheckIcon,
   BuildingIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -13,6 +15,7 @@ import {
   type LucideIcon,
   NetworkIcon,
   RefreshCwIcon,
+  ServerIcon,
   SmartphoneIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -87,6 +90,11 @@ function MethodBadge({ method }: { method: string }) {
   );
 }
 
+function extraStringArray(a: Asset, key: string): string[] {
+  const value = a.extra?.[key];
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
 function statusTone(code: number) {
   if (code >= 500) return "text-red-500";
   if (code >= 400) return "text-amber-500";
@@ -102,10 +110,32 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
   { key: "root_domain", label: "根域名", icon: GlobeIcon },
   { key: "ip", label: "IP", icon: NetworkIcon },
   { key: "subdomain", label: "子域名", icon: GlobeIcon },
-  { key: "app", label: "应用", icon: SmartphoneIcon },
   { key: "service", label: "服务", icon: LayoutTemplateIcon },
   { key: "endpoint", label: "接口", icon: LinkIcon },
+  { key: "mini", label: "小程序", icon: AppWindowIcon },
+  { key: "mobile", label: "移动端", icon: SmartphoneIcon },
+  { key: "dns", label: "DNS", icon: ServerIcon },
+  { key: "cert", label: "证书", icon: BadgeCheckIcon },
 ];
+
+// 与资产发现页来源分类一致的视图标签：它们不对应 assets.type，而是按
+// 资产 extra.discovery_categories 过滤（同步时自动写入）。
+const DISCOVERY_CATEGORY_TABS = new Set(["mini", "mobile", "dns", "cert"]);
+const PHYSICAL_ASSET_TYPES = new Set(["root_domain", "ip", "subdomain", "app", "service", "endpoint"]);
+const ASSET_TYPE_LABELS: Record<string, string> = {
+  root_domain: "根域名",
+  ip: "IP",
+  subdomain: "子域名",
+  app: "应用",
+  service: "服务",
+  endpoint: "接口",
+};
+const DISCOVERY_CATEGORY_LABELS: Record<string, string> = {
+  mini: "小程序",
+  mobile: "移动端",
+  dns: "DNS",
+  cert: "证书",
+};
 
 export default function AssetsPage() {
   const [rows, setRows] = React.useState<Asset[]>([]);
@@ -252,9 +282,13 @@ export default function AssetsPage() {
     const dsl = query.trim();
     setLoading(true);
     const offset = page * size;
+    const virtualCategory = DISCOVERY_CATEGORY_TABS.has(tab) ? tab : "";
+    const typeParam = virtualCategory ? "" : tab;
     const run = async () => {
       try {
-        const r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
+        const r = dsl
+          ? await api.searchAssets(dsl, typeParam, size, offset, virtualCategory)
+          : await api.assets(typeParam, size, offset, virtualCategory);
         if (assetsRequestRef.current !== request) return;
         setRows(r.assets);
         setRowsTab(tab);
@@ -295,7 +329,9 @@ export default function AssetsPage() {
   const companyName = (id?: number) => (id ? (companyById.get(id) ?? "") : "");
 
   const tabCounts: Record<string, number> = { ...counts, company: companies.length };
-  const totalAssets = Object.values(counts).reduce((a, b) => a + b, 0);
+  const totalAssets = Object.entries(counts)
+    .filter(([key]) => PHYSICAL_ASSET_TYPES.has(key))
+    .reduce((sum, [, value]) => sum + value, 0);
 
   // rows are already the current server-side page.
   const tabData = (type: string): Asset[] => (rowsTab === type ? rows : []);
@@ -546,46 +582,6 @@ export default function AssetsPage() {
           </AssetCard>
         </TabsContent>
 
-        {/* 应用 */}
-        <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
-          {searchBox}
-          <AssetCard
-            cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", ""]}
-            loaded={loaded}
-            total={total}
-            page={page}
-            size={size}
-            onSize={setSize}
-            onPage={setPage}
-            rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
-          >
-            {slice(tabData("app")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
-                </TableCell>
-                <TableCell className="text-xs font-medium">{a.app_name || "—"}</TableCell>
-                <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
-                <TableCell className="text-xs">{a.category || "—"}</TableCell>
-                <TableCell className="text-xs">{a.app_icp || "—"}</TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.app_name || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
-              </TableRow>
-            ))}
-          </AssetCard>
-        </TabsContent>
-
         {/* 服务 */}
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
@@ -732,6 +728,92 @@ export default function AssetsPage() {
             ))}
           </AssetCard>
         </TabsContent>
+
+        {/* 发现来源分类视图：小程序 / 移动端 / DNS / 证书 */}
+        {Array.from(DISCOVERY_CATEGORY_TABS).map((cat) => (
+          <TabsContent key={cat} value={cat} className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
+            {searchBox}
+            <AssetCard
+              cols={["", "类型", "资产", "来源分类", "归属 / 说明", ""]}
+              loaded={loaded}
+              total={total}
+              page={page}
+              size={size}
+              onSize={setSize}
+              onPage={setPage}
+              rows={currentRows}
+              selected={selected}
+              onToggleAll={(ids) => toggleSelectAll(ids)}
+            >
+              {slice(tabData(cat)).map((a) => {
+                const cats = extraStringArray(a, "discovery_categories");
+                const provs = extraStringArray(a, "discovery_providers");
+                const primary = a.app_name || a.domain || a.url || a.ip || `资产 ${a.id}`;
+                const isURL = Boolean(a.url && /^https?:\/\//.test(a.url));
+                const note = a.category || a.app_description || a.page_title || a.service_name || "";
+                return (
+                  <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
+                    <TableCell className="w-8 pr-0">
+                      <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className="text-[11px]">
+                        {ASSET_TYPE_LABELS[a.type] ?? a.type}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="max-w-xs truncate font-mono text-xs" title={a.url || primary}>
+                      {isURL ? (
+                        <a
+                          href={a.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          {primary}
+                        </a>
+                      ) : (
+                        primary
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1">
+                        {cats.map((c) => (
+                          <Badge key={c} variant="secondary" className="text-[10px]">
+                            {DISCOVERY_CATEGORY_LABELS[c] ?? c}
+                          </Badge>
+                        ))}
+                        {provs.slice(0, 3).map((p) => (
+                          <Badge key={p} variant="outline" className="font-mono text-[10px] text-muted-foreground">
+                            {p}
+                          </Badge>
+                        ))}
+                        {provs.length > 3 && (
+                          <span className="text-[10px] text-muted-foreground" title={provs.join(", ")}>
+                            +{provs.length - 3}
+                          </span>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="max-w-[12rem] truncate text-xs text-muted-foreground" title={note}>
+                      {companyName(a.company_id) || note || "—"}
+                    </TableCell>
+                    <TableCell className="w-8 pl-0">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-7 text-muted-foreground hover:text-destructive"
+                        onClick={() => openDelete([a.id])}
+                        aria-label={`删除资产 ${primary}`}
+                      >
+                        <Trash2Icon className="size-3.5" />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </AssetCard>
+          </TabsContent>
+        ))}
       </Tabs>
 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>

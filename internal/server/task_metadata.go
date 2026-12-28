@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dukeimp/sisrc/internal/db"
+	"github.com/dukeimp/sisrc/internal/scenario"
 )
 
 const (
@@ -26,6 +27,7 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
 	var request struct {
 		Name   *string `json:"name"`
+		Mode   *string `json:"mode"`
 		Pinned *bool   `json:"pinned"`
 	}
 	if err := decode(r, &request); err != nil {
@@ -37,8 +39,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name 或 pinned")
+	if request.Name == nil && request.Pinned == nil && request.Mode == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、mode 或 pinned")
 		return
 	}
 	if request.Name != nil {
@@ -53,7 +55,16 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned})
+	if request.Mode != nil {
+		mode, ok := scenario.ParseStrict(*request.Mode)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "测试场景只能是 "+scenario.NameList())
+			return
+		}
+		normalized := string(mode)
+		request.Mode = &normalized
+	}
+	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Mode: request.Mode, Pinned: request.Pinned})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

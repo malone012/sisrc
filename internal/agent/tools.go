@@ -11,6 +11,8 @@ import (
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/dukeimp/sisrc/internal/db"
+	"github.com/dukeimp/sisrc/internal/honeypotrules"
+	"github.com/dukeimp/sisrc/internal/scenario"
 )
 
 // compactIntents distills intents to {id, summary, state, asset_ids, parents,
@@ -57,7 +59,8 @@ type ToolSet struct {
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
 	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	mode            scenario.Mode // 测试场景（默认 src）；由 SetScenario 设置
+	taskID          int64       // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -525,6 +528,25 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// decomposed goals.
 	if description, goal, err := t.ts.Root(); err == nil {
 		out["task"] = map[string]any{"description": description, "goal": goal}
+	}
+	// 当前场景以结构化数据随态势下发（不改写提示词）：让 planner / worker 在
+	// 规划与执行时能看到这是源码审计 / 外网渗透 / 高危专项等场景，从而理解
+	// 工具集差异与预检策略差异。
+	out["scenario"] = map[string]any{"mode": string(t.Scenario()), "label": t.Scenario().Label()}
+	// 沙箱隔离与目标侧蜜罐精确规避状态以结构化数据随态势下发（不改写提示词）。
+	if t.taskID > 0 && t.as != nil {
+		policy, isolation, err := t.as.TaskSandboxPolicy(t.taskID)
+		if err == nil && isolation {
+			block := map[string]any{
+				"isolation":          true,
+				"honeypot_avoidance": policy.HoneypotAvoidance,
+				"rule_count":         honeypotrules.Count(),
+			}
+			if avoided, err := t.as.ListSandboxAvoidedEndpoints(t.taskID); err == nil && len(avoided) > 0 {
+				block["avoided_endpoints"] = avoided
+			}
+			out["sandbox"] = block
+		}
 	}
 	// Direct source tasks are a live, read-only blackboard view. Keep their
 	// summaries in a separate field so their intents never enter this task's
@@ -1271,7 +1293,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。服务端强制校验：本任务必须至少有 1 条已确认漏洞（report_finding 落库），且触发全部目标 met 时队列里不能有未执行或在跑的意图，否则拒绝标记。",
 		obj(map[string]any{
 			"goal_id":     idp("目标节点 id"),
 			"evidence_id": idp("证明它的发现/事实节点 id"),
@@ -1296,6 +1318,36 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
 			}
+			// Hard guard: a bare fact can never prove a vulnerability-hunting goal
+			// when no confirmed finding has been recorded yet.
+			if t.ts != nil {
+				findings, err := t.ts.CountFindings()
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("目标达成校验失败：%v", err)), nil
+				}
+				if findings == 0 {
+					return actool.Errorf("禁止标记目标 met：findings_total=0，本任务尚未登记任何已确认漏洞；任何 fact 都不能证明漏洞挖掘目标达成，请先 report_finding 或继续派发意图挖掘"), nil
+				}
+				// If this call would complete the last open goal, the whole task
+				// finishes — make sure no queued or in-flight intent is abandoned.
+				goals, gerr := t.ts.ListByKind(db.KindGoal, 1000)
+				if gerr == nil && len(goals) > 0 {
+					allMetAfter := true
+					for _, g := range goals {
+						if g.ID != goal && g.State != "met" {
+							allMetAfter = false
+							break
+						}
+					}
+					if allMetAfter {
+						if reason, err := GoalCompletionBlocker(t.ts); err != nil {
+							return actool.Errorf(fmt.Sprintf("目标达成校验失败：%v", err)), nil
+						} else if reason != "" {
+							return actool.Errorf(fmt.Sprintf("禁止触发任务收官：%s", reason)), nil
+						}
+					}
+				}
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
 			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
@@ -1319,9 +1371,16 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
+	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。服务端强制校验：必须已有确认漏洞且无待执行/在跑意图。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.ts != nil {
+				if reason, err := GoalCompletionBlocker(t.ts); err != nil {
+					return actool.Errorf(fmt.Sprintf("目标达成校验失败：%v", err)), nil
+				} else if reason != "" {
+					return actool.Errorf(fmt.Sprintf("禁止结束任务：%s", reason)), nil
+				}
+			}
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			t.GoalMet = true
@@ -2156,6 +2215,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getPlannerTodoList(), t.updatePlannerTodoList(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),

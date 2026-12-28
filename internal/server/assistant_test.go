@@ -92,6 +92,22 @@ func TestAssistantAutomaticScopesAreMandatory(t *testing.T) {
 	}
 }
 
+func TestAssistantApprovalAIWaitConfig(t *testing.T) {
+	cfg := defaultAssistantConfig()
+	if cfg.ApprovalAIWaitSec != 30 {
+		t.Fatalf("expected 30s human approval window, got %d", cfg.ApprovalAIWaitSec)
+	}
+	cfg.ApprovalAIWaitSec = 0
+	normalized, err := normalizeAssistantConfig(cfg)
+	if err != nil || normalized.ApprovalAIWaitSec != 0 {
+		t.Fatalf("0 must disable AI takeover: %d %v", normalized.ApprovalAIWaitSec, err)
+	}
+	cfg.ApprovalAIWaitSec = 601
+	if _, err := normalizeAssistantConfig(cfg); err == nil {
+		t.Fatal("approval_ai_wait_sec above 600 must be rejected")
+	}
+}
+
 func TestAssistantChatValidation(t *testing.T) {
 	valid := []assistantChatMessage{{Role: "user", Content: " 现在什么情况？ "}}
 	messages, err := sanitizeAssistantChat(valid)

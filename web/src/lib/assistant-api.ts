@@ -26,10 +26,18 @@ export type AssistantConfig = {
   profile_id: number;
   notifications: Record<string, boolean>;
   min_severity: "" | "low" | "medium" | "high" | "critical";
+  finding_notify_severities: string[];
+  notify_task_ids: string[];
+  honeypot_notify_kinds: string[];
+  honeypot_notify_statuses: string[];
+  honeypot_notify_min_confidence: number;
+  network_notify_reasons: string[];
+  notify_cooldown_sec: number;
   authorized_actions: string[];
   auto_approve: boolean;
   approval_policy: "deny" | "model";
   approval_tools: string[];
+  approval_ai_wait_sec: number;
   auto_resume: boolean;
   resume_task_ids: string[];
   auto_honeypot: boolean;
@@ -116,7 +124,7 @@ export const assistantApi = {
       body: JSON.stringify(config),
     }),
   status: () => http<AssistantStatus>("/assistant/status"),
-  records: () => http<{ items: AssistantRecord[] }>("/assistant/records?limit=100"),
+  records: () => http<{ items: AssistantRecord[] }>("/assistant/records?limit=200"),
   clearRecords: () =>
     http<{ ok: boolean }>("/assistant/records", {
       method: "DELETE",

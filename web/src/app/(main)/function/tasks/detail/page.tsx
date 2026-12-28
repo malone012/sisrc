@@ -47,8 +47,10 @@ import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
+import { ArtexParityTab } from "./_tabs/artex-parity-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
+import { SandboxHoneypotTab } from "./_tabs/sandbox-honeypot-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 
 const TABS = [
@@ -61,6 +63,8 @@ const TABS = [
   { value: "assets", label: "测试资产" },
   { value: "coverage", label: "资产覆盖图" },
   { value: "intercept", label: "拦截审批" },
+  { value: "sandbox", label: "蜜罐规避" },
+  { value: "parity", label: "能力对齐" },
   { value: "report", label: "报告" },
 ];
 
@@ -488,6 +492,12 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
           <InterceptTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="sandbox" className="mt-0">
+          <SandboxHoneypotTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="parity" className="mt-0">
+          <ArtexParityTab taskId={id} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
           {task.id === id && <ReportTab key={id} task={task} />}

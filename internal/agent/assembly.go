@@ -82,10 +82,12 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// agent isn't bound to (or that are disabled) and swap in overridden
 	// descriptions/schemas + default injection. MCP/skill/host tools have no row
 	// and pass through untouched, so deferred/unlock wiring stays consistent.
+	out = adaptContainerSandboxBaseTools(out)
 	if ToolResolve != nil {
 		out = ToolResolve(ctx, agentKey, out)
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out = adaptContainerSandboxHostOnlyTools(out)
 	for i, t := range out {
 		out[i] = guardPanic(observeCompletedTool(t, agentKey))
 	}

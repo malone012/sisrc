@@ -102,7 +102,7 @@ Copy-Item bin\config.example.json bin\config.json
 
 ## 从当前源码构建并启动
 
-本地源码构建需要 Go 1.26.11+、Node.js/npm 和可访问的 PostgreSQL。项目版本记录在 `web/package.json`，当前源码版本为 `0.0.1`。以下打包命令会自动构建并内嵌前端，随后可在对应发布目录或解压目录使用 `run-sisrc` 启动。
+本地源码构建需要 Go 1.26.11+、Node.js/npm 和可访问的 PostgreSQL。项目版本记录在 `web/package.json`，当前源码版本为 `0.0.3`。以下打包命令会自动构建并内嵌前端，随后可在对应发布目录或解压目录使用 `run-sisrc` 启动。
 
 Windows 原生打包：
 

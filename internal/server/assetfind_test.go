@@ -116,7 +116,8 @@ func TestRegisterAssetFindRoutes(t *testing.T) {
 		{http.MethodGet, "/api/assetfind/providers"}, {http.MethodGet, "/api/assetfind/jobs"},
 		{http.MethodPost, "/api/assetfind/jobs"}, {http.MethodGet, "/api/assetfind/jobs/job-1"},
 		{http.MethodDelete, "/api/assetfind/jobs/job-1"}, {http.MethodGet, "/api/assetfind/jobs/job-1/items"},
-		{http.MethodPost, "/api/assetfind/jobs/job-1/import"}, {http.MethodPost, "/api/assetfind/jobs/job-1/create-task"},
+		{http.MethodPost, "/api/assetfind/jobs/job-1/import"}, {http.MethodPost, "/api/assetfind/jobs/job-1/sync-assets"},
+		{http.MethodPost, "/api/assetfind/jobs/job-1/create-task"},
 	} {
 		request := httptest.NewRequest(route.method, route.path, nil)
 		_, pattern := mux.Handler(request)

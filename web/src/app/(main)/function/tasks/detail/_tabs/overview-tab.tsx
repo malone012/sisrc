@@ -78,7 +78,7 @@ const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
   auto: "任务内自主发现",
   agent: "Agent 扩展",
   manual: "人工加入",
-  cyberspace: "网络空间搜索引擎",
+  cyberspace: "空间引擎",
 };
 
 function scopeSourceLabel(row: TaskScopeRow): string {

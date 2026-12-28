@@ -1,8 +1,11 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+
+	"github.com/dukeimp/sisrc/internal/sandbox"
 )
 
 // TaskInterceptRuleInput is one task-level rule supplied at task creation.
@@ -106,6 +109,44 @@ func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error)
 func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
 	_, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
 	return err
+}
+
+// TaskSandboxPolicy exposes the task's frozen sandbox policy to the egress gate.
+func (s *AssetStore) TaskSandboxPolicy(taskID int64) (sandbox.Policy, bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return sandbox.DefaultPolicy(), true, nil
+	}
+	return s.db.TaskSandboxPolicy(context.Background(), taskID)
+}
+
+// ReportSandboxHoneypot records and disposes a target-side honeypot clue.
+func (s *AssetStore) ReportSandboxHoneypot(ctx context.Context, req SandboxHoneypotReport) (*SandboxHoneypotDecision, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("sandbox honeypot store is unavailable")
+	}
+	return s.db.ReportSandboxHoneypot(ctx, req)
+}
+
+// ListSandboxAvoidedEndpoints returns the exact endpoint URLs currently avoided
+// by high-confidence honeypot rules for this task.
+func (s *AssetStore) ListSandboxAvoidedEndpoints(taskID int64) ([]string, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled AND action='block' AND kind='exact_url' AND note LIKE '[蜜罐规避]%' ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var pattern string
+		if err := rows.Scan(&pattern); err != nil {
+			return nil, err
+		}
+		out = append(out, pattern)
+	}
+	return out, rows.Err()
 }
 
 // insertTaskInterceptRules inserts task-level rules within the task-creation

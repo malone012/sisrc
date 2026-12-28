@@ -293,7 +293,9 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				sourceIDs = append(sourceIDs, id)
 			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
+			// 场景默认继承父任务（未传 mode 时），避免编排产生的子任务丢失场景区分。
 			var pin *int64
+			mode := ""
 			if id := parseProfileID(a.LLMProfileID); id > 0 {
 				if _, ok := s.loadProfileConfig(id); !ok {
 					return actool.Errorf(fmt.Sprintf("LLM 配置 #%d 不存在或未设置 API Key", id)), nil
@@ -304,11 +306,25 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					pin = pt.LLMProfileID
 				}
 			}
+			sandboxIsolation := true
+			if a.ParentRef != "" {
+				if pt, ok := s.m.Task(a.ParentRef); ok {
+					mode = pt.Mode
+					sandboxIsolation = pt.SandboxIsolation
+				}
+			}
+			sandboxIsolation, sandboxPolicy, sandboxErr := s.resolveCreateTaskSandbox(context.Background(), &sandboxIsolation)
+			if sandboxErr != nil {
+				return actool.Errorf(sandboxErr.Error()), nil
+			}
 			var llmIDs []int64
 			if pin != nil {
 				llmIDs = []int64{*pin}
 			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
+				Mode:                 mode,
+				SandboxIsolation:     &sandboxIsolation,
+				SandboxPolicy:        sandboxPolicy,
 				SourceTaskIDs:        sourceIDs,
 				LLMProfileIDs:        llmIDs,
 				TimeoutSeconds:       a.TimeoutSeconds,

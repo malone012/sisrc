@@ -28,25 +28,34 @@ const (
 // action which can change execution state is deny-by-default; enabling the
 // assistant alone only enables read-only observation and chat.
 type assistantConfig struct {
-	Enabled               bool            `json:"enabled"`
-	Realtime              bool            `json:"realtime"`
-	Quiet                 bool            `json:"quiet"`
-	ProfileID             int64           `json:"profile_id"`
-	Notifications         map[string]bool `json:"notifications"`
-	MinSeverity           string          `json:"min_severity"`
-	AuthorizedActions     []string        `json:"authorized_actions"`
-	AutoApprove           bool            `json:"auto_approve"`
-	ApprovalPolicy        string          `json:"approval_policy"` // deny | model
-	ApprovalTools         []string        `json:"approval_tools"`
-	AutoResume            bool            `json:"auto_resume"`
-	ResumeTaskIDs         []string        `json:"resume_task_ids"`
-	AutoHoneypot          bool            `json:"auto_honeypot"`
-	HoneypotSubtypes      []string        `json:"honeypot_subtypes"`
-	HoneypotMinConfidence float64         `json:"honeypot_min_confidence"`
+	Enabled                 bool            `json:"enabled"`
+	Realtime                bool            `json:"realtime"`
+	Quiet                   bool            `json:"quiet"`
+	ProfileID               int64           `json:"profile_id"`
+	Notifications           map[string]bool `json:"notifications"`
+	MinSeverity             string          `json:"min_severity"`
+	FindingNotifySeverities []string        `json:"finding_notify_severities"`
+	NotifyTaskIDs           []string        `json:"notify_task_ids"`
+	HoneypotNotifyKinds     []string        `json:"honeypot_notify_kinds"`
+	HoneypotNotifyStatuses  []string        `json:"honeypot_notify_statuses"`
+	HoneypotNotifyMinConf   int             `json:"honeypot_notify_min_confidence"`
+	NetworkNotifyReasons    []string        `json:"network_notify_reasons"`
+	NotifyCooldownSec       int             `json:"notify_cooldown_sec"`
+	AuthorizedActions       []string        `json:"authorized_actions"`
+	AutoApprove             bool            `json:"auto_approve"`
+	ApprovalPolicy          string          `json:"approval_policy"` // deny | model
+	ApprovalTools           []string        `json:"approval_tools"`
+	ApprovalAIWaitSec       int             `json:"approval_ai_wait_sec"` // 人工等待秒数，0=关闭 AI 接管
+	AutoResume              bool            `json:"auto_resume"`
+	ResumeTaskIDs           []string        `json:"resume_task_ids"`
+	AutoHoneypot            bool            `json:"auto_honeypot"`
+	HoneypotSubtypes        []string        `json:"honeypot_subtypes"`
+	HoneypotMinConfidence   float64         `json:"honeypot_min_confidence"`
 }
 
 type assistantCatalogItem struct {
 	Key         string `json:"key"`
+	Group       string `json:"group,omitempty"`
 	Label       string `json:"label"`
 	Description string `json:"description"`
 	Supported   bool   `json:"supported"`
@@ -100,6 +109,22 @@ type assistantRuntime struct {
 	approvalSeen   map[int64]bool
 	attempts       map[string]time.Time
 
+	// Notification watchers for findings, WAF, honeypot reviews and egress proxy.
+	findings              map[int64]string
+	lastRetestAt          time.Time
+	retestSeen            map[int64]bool
+	lastWAFEvidenceAt     time.Time
+	lastWAFIntentAt       time.Time
+	wafSeen               map[string]bool
+	lastHoneypotReviewAt  time.Time
+	honeypotConfirmedSeen map[int64]bool
+	lastSwitchTime        int64
+	switchSeen            map[string]bool
+	lastProbeAt           int64
+	lastProbeOK           bool
+	lastProbeError        string
+	notifyLast            map[string]time.Time
+
 	subsMu sync.Mutex
 	subs   map[chan assistantRecord]struct{}
 }
@@ -107,16 +132,28 @@ type assistantRuntime struct {
 var assistantRuntimes sync.Map // map[*Server]*assistantRuntime; avoids expanding shared Server
 
 var assistantEventCatalog = []assistantCatalogItem{
-	{Key: "task.created", Label: "任务创建", Description: "发现新的任务"},
-	{Key: "task.paused", Label: "任务暂停", Description: "任务从运行状态变为暂停"},
-	{Key: "task.resumed", Label: "任务续跑", Description: "暂停任务重新进入运行或排队"},
-	{Key: "task.finished", Label: "任务完成", Description: "任务进入完成终态"},
-	{Key: "task.failed", Label: "任务失败", Description: "任务进入失败或超时终态"},
-	{Key: "task.llm_error", Label: "任务模型异常", Description: "任务模型链耗尽"},
-	{Key: "finding.created", Label: "新发现", Description: "发现新的漏洞记录，可按最低级别过滤"},
-	{Key: "approval.pending", Label: "待审批请求", Description: "工具调用进入人工审批队列"},
-	{Key: "honeypot.signal", Label: "蜜罐新信号", Description: "反 AI 蜜罐写入新信号"},
-	{Key: "assistant.action", Label: "助手动作结果", Description: "手动或自动动作的真实执行结果"},
+	{Key: "task.created", Group: "task", Label: "任务创建", Description: "发现新的挖掘任务"},
+	{Key: "task.queued", Group: "task", Label: "任务排队", Description: "任务因并发上限进入等待队列"},
+	{Key: "task.started", Group: "task", Label: "任务开始运行", Description: "任务从创建或排队进入运行状态"},
+	{Key: "task.paused", Group: "task", Label: "任务暂停", Description: "任务从运行状态变为暂停"},
+	{Key: "task.resumed", Group: "task", Label: "任务续跑", Description: "暂停任务重新进入运行或排队"},
+	{Key: "task.finished", Group: "task", Label: "任务完成", Description: "任务进入完成终态"},
+	{Key: "task.failed", Group: "task", Label: "任务失败", Description: "任务进入失败终态"},
+	{Key: "task.timeout", Group: "task", Label: "任务超时", Description: "任务超过设定时限进入超时终态"},
+	{Key: "task.llm_error", Group: "task", Label: "任务模型异常", Description: "任务模型链耗尽或触发模型熔断"},
+	{Key: "finding.created", Group: "finding", Label: "新增漏洞", Description: "发现新的漏洞记录，可按级别筛选"},
+	{Key: "finding.status_changed", Group: "finding", Label: "漏洞状态变更", Description: "漏洞处置状态发生变化（确认、修复、误报、忽略等）"},
+	{Key: "finding.retest", Group: "finding", Label: "漏洞复测完成", Description: "漏洞复测结束并产生复现/修复/不确定结论"},
+	{Key: "honeypot.signal", Group: "honeypot", Label: "蜜罐新信号", Description: "反 AI 蜜罐写入新信号，可按类型、状态与置信度筛选"},
+	{Key: "honeypot.confirmed", Group: "honeypot", Label: "蜜罐已确认", Description: "蜜罐信号被研判确认为真实蜜罐"},
+	{Key: "waf.detected", Group: "waf", Label: "WAF 识别", Description: "任务执行中识别到 WAF/防护指纹（仅检测，不暂停任务）"},
+	{Key: "waf.blocked", Group: "waf", Label: "WAF 确认拦截", Description: "确认目标 WAF 拦截并暂停受影响的意图"},
+	{Key: "waf.proxy_switch", Group: "waf", Label: "WAF 触发出口切换", Description: "代理识别 WAF 质询或拦截响应头后自动切换出口节点"},
+	{Key: "network.switch", Group: "network", Label: "出口自动切换", Description: "代理/VPN 出口因故障、请求异常或轮换规则切换，可按原因筛选"},
+	{Key: "network.no_usable", Group: "network", Label: "无可用出口节点", Description: "没有 30 分钟内探测成功的可用节点，无法完成切换"},
+	{Key: "network.probe_failed", Group: "network", Label: "出口探测失败", Description: "代理出口健康探测失败或返回异常"},
+	{Key: "approval.pending", Group: "governance", Label: "待审批请求", Description: "工具调用进入人工审批队列"},
+	{Key: "assistant.action", Group: "assistant", Label: "助手动作结果", Description: "手动或自动动作的真实执行结果"},
 }
 
 var assistantActionCatalog = []assistantCatalogItem{
@@ -129,6 +166,11 @@ var assistantActionCatalog = []assistantCatalogItem{
 	{Key: "network.block", Label: "网络封禁", Description: "SISRC 没有防火墙/网络封禁执行器", Supported: false, Reason: "蜜罐确认只写平台约束，不等同网络封禁"},
 }
 
+var assistantHoneypotKinds = []string{"countermeasure", "consumption", "fingerprint", "canary", "honeytool", "agent_fp", "anomaly"}
+var assistantHoneypotStatuses = []string{"observing", "pending", "confirmed", "dismissed"}
+var assistantFindingSeverities = []string{"critical", "high", "medium", "low"}
+var assistantNetworkReasons = []string{"failover", "request_error", "rotate", "count", "manual_select"}
+
 func defaultAssistantConfig() assistantConfig {
 	notifications := map[string]bool{}
 	for _, item := range assistantEventCatalog {
@@ -136,7 +178,11 @@ func defaultAssistantConfig() assistantConfig {
 	}
 	return assistantConfig{
 		Realtime: true, Notifications: notifications, ApprovalPolicy: "deny",
-		AuthorizedActions: []string{}, ApprovalTools: []string{}, ResumeTaskIDs: []string{},
+		FindingNotifySeverities: []string{}, NotifyTaskIDs: []string{},
+		HoneypotNotifyKinds: []string{}, HoneypotNotifyStatuses: []string{}, HoneypotNotifyMinConf: 0,
+		NetworkNotifyReasons: []string{"failover", "request_error", "rotate", "count"},
+		NotifyCooldownSec:    0,
+		AuthorizedActions:    []string{}, ApprovalTools: []string{}, ApprovalAIWaitSec: 30, ResumeTaskIDs: []string{},
 		HoneypotSubtypes: []string{}, HoneypotMinConfidence: 95,
 	}
 }
@@ -154,10 +200,91 @@ func normalizeAssistantConfig(cfg assistantConfig) (assistantConfig, error) {
 			return cfg, fmt.Errorf("未知通知事件 %q", key)
 		}
 	}
+	var err error
+	// 新版本新增的事件在旧配置里没有键：按默认值补齐，保证升级后即可收到新类别通知。
+	for _, item := range assistantEventCatalog {
+		if _, ok := cfg.Notifications[item.Key]; !ok {
+			cfg.Notifications[item.Key] = item.Key != "assistant.action"
+		}
+	}
 	switch cfg.MinSeverity {
 	case "", "low", "medium", "high", "critical":
 	default:
 		return cfg, errors.New("min_severity 必须是 low / medium / high / critical 或空")
+	}
+	cfg.FindingNotifySeverities, err = cleanAssistantStrings(cfg.FindingNotifySeverities, 4, 32, false)
+	if err != nil {
+		return cfg, fmt.Errorf("finding_notify_severities: %w", err)
+	}
+	if len(cfg.FindingNotifySeverities) > 0 {
+		valid := map[string]bool{}
+		for _, item := range assistantFindingSeverities {
+			valid[item] = true
+		}
+		for _, sev := range cfg.FindingNotifySeverities {
+			if !valid[sev] {
+				return cfg, fmt.Errorf("finding_notify_severities 含无效级别 %q", sev)
+			}
+		}
+	}
+	cfg.NotifyTaskIDs, err = cleanAssistantStrings(cfg.NotifyTaskIDs, 100, 128, false)
+	if err != nil {
+		return cfg, fmt.Errorf("notify_task_ids: %w", err)
+	}
+	for i, raw := range cfg.NotifyTaskIDs {
+		id, ok := canonicalTaskID(raw)
+		if !ok {
+			return cfg, fmt.Errorf("无效通知任务 ID %q", raw)
+		}
+		cfg.NotifyTaskIDs[i] = id
+	}
+	cfg.HoneypotNotifyKinds, err = cleanAssistantStrings(cfg.HoneypotNotifyKinds, len(assistantHoneypotKinds), 32, false)
+	if err != nil {
+		return cfg, fmt.Errorf("honeypot_notify_kinds: %w", err)
+	}
+	validKinds := map[string]bool{}
+	for _, item := range assistantHoneypotKinds {
+		validKinds[item] = true
+	}
+	for _, kind := range cfg.HoneypotNotifyKinds {
+		if !validKinds[kind] {
+			return cfg, fmt.Errorf("honeypot_notify_kinds 含无效类型 %q", kind)
+		}
+	}
+	cfg.HoneypotNotifyStatuses, err = cleanAssistantStrings(cfg.HoneypotNotifyStatuses, len(assistantHoneypotStatuses), 32, false)
+	if err != nil {
+		return cfg, fmt.Errorf("honeypot_notify_statuses: %w", err)
+	}
+	validStatuses := map[string]bool{}
+	for _, item := range assistantHoneypotStatuses {
+		validStatuses[item] = true
+	}
+	for _, status := range cfg.HoneypotNotifyStatuses {
+		if !validStatuses[status] {
+			return cfg, fmt.Errorf("honeypot_notify_statuses 含无效状态 %q", status)
+		}
+	}
+	if cfg.HoneypotNotifyMinConf < 0 || cfg.HoneypotNotifyMinConf > 100 {
+		return cfg, errors.New("honeypot_notify_min_confidence 必须在 0-100 之间")
+	}
+	cfg.NetworkNotifyReasons, err = cleanAssistantStrings(cfg.NetworkNotifyReasons, len(assistantNetworkReasons), 64, false)
+	if err != nil {
+		return cfg, fmt.Errorf("network_notify_reasons: %w", err)
+	}
+	validReasons := map[string]bool{}
+	for _, item := range assistantNetworkReasons {
+		validReasons[item] = true
+	}
+	for _, reason := range cfg.NetworkNotifyReasons {
+		if !validReasons[reason] {
+			return cfg, fmt.Errorf("network_notify_reasons 含无效原因 %q", reason)
+		}
+	}
+	if cfg.NotifyCooldownSec < 0 || cfg.NotifyCooldownSec > 3600 {
+		return cfg, errors.New("notify_cooldown_sec 必须在 0-3600 之间")
+	}
+	if cfg.ApprovalAIWaitSec < 0 || cfg.ApprovalAIWaitSec > 600 {
+		return cfg, errors.New("approval_ai_wait_sec 必须在 0-600 之间")
 	}
 	// 助手不暴露 profile 绑定：始终跟随当前激活的 LLM profile。
 	// 忽略历史配置中可能存在的非零 profile_id，避免残留绑定继续生效。
@@ -168,7 +295,6 @@ func normalizeAssistantConfig(cfg assistantConfig) (assistantConfig, error) {
 			validActions[item.Key] = true
 		}
 	}
-	var err error
 	cfg.AuthorizedActions, err = cleanAssistantStrings(cfg.AuthorizedActions, 20, 64, false)
 	if err != nil {
 		return cfg, fmt.Errorf("authorized_actions: %w", err)
@@ -276,7 +402,11 @@ func (s *Server) assistantRuntime() *assistantRuntime {
 	if existing, ok := assistantRuntimes.Load(s); ok {
 		return existing.(*assistantRuntime)
 	}
-	rt := &assistantRuntime{taskStates: map[string]string{}, approvalSeen: map[int64]bool{}, attempts: map[string]time.Time{}, subs: map[chan assistantRecord]struct{}{}}
+	rt := &assistantRuntime{
+		taskStates: map[string]string{}, approvalSeen: map[int64]bool{}, attempts: map[string]time.Time{}, subs: map[chan assistantRecord]struct{}{},
+		findings: map[int64]string{}, retestSeen: map[int64]bool{}, wafSeen: map[string]bool{},
+		honeypotConfirmedSeen: map[int64]bool{}, switchSeen: map[string]bool{}, notifyLast: map[string]time.Time{},
+	}
 	actual, _ := assistantRuntimes.LoadOrStore(s, rt)
 	return actual.(*assistantRuntime)
 }
@@ -546,6 +676,7 @@ func (s *Server) assistantEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 type assistantChatMessage struct {
+	ID      string `json:"id,omitempty"`
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
@@ -582,7 +713,7 @@ func sanitizeAssistantChat(messages []assistantChatMessage) ([]llm.Message, erro
 }
 
 func (s *Server) assistantChat(w http.ResponseWriter, r *http.Request) {
-	pg, _ := s.assistantDB(w)
+	pg, rt := s.assistantDB(w)
 	if pg == nil {
 		return
 	}
@@ -622,22 +753,10 @@ func (s *Server) assistantChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	system := s.assistantSituationPrompt(r.Context())
-	temp := 0.2
 	ctx := llmrec.WithWorker(r.Context(), "assistant")
-	completion := llm.CompletionRequest{System: []string{system}, Messages: messages, MaxTokens: 1200, Temperature: &temp, Thinking: "disabled"}
-	var answer strings.Builder
-	for event, streamErr := range provider.Stream(ctx, completion) {
-		if streamErr != nil {
-			writeErr(w, 502, "模型调用失败: "+streamErr.Error())
-			return
-		}
-		if event.Type == llm.SETextDelta {
-			answer.WriteString(event.Text)
-		}
-	}
-	reply := strings.TrimSpace(answer.String())
-	if reply == "" {
-		writeErr(w, 502, "模型返回空内容")
+	reply, chatErr := s.assistantChatWithTools(ctx, pg, rt, cfg, provider, system, messages)
+	if chatErr != nil {
+		writeErr(w, 502, chatErr.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"reply": reply, "profile_id": profileID})
@@ -645,7 +764,7 @@ func (s *Server) assistantChat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) assistantSituationPrompt(ctx context.Context) string {
 	var b strings.Builder
-	b.WriteString("你是 SISRC 的只读安全值守助手。用中文简洁回答，先结论后依据。只能依据以下实时数据，不知道就明确说没有记录。不能声称执行了审批、续跑、修复、封禁或其他动作；动作必须由用户通过授权动作接口执行。\n\n【任务】\n")
+	b.WriteString("你是 SISRC 的安全值守助手。用中文简洁回答，先结论后依据。态势问题只能依据以下实时数据，不知道就明确说没有记录。你可以通过工具查看和配置 MCP 服务器（列表、新建/修改、删除、刷新工具列表）；只有用户明确要求时才调用工具，配置结果只能依据工具返回说明，不能编造。除 MCP 配置外，不能声称执行了审批、续跑、修复、封禁或其他动作；这些动作必须由用户通过授权动作接口执行。\n\n【任务】\n")
 	for _, task := range s.m.List() {
 		state := task.lifecycleSnapshot()
 		fmt.Fprintf(&b, "- ID %s 名称 %s 状态 %s", task.ID, strings.TrimSpace(state.Name), s.resolvedTaskStatus(task))
@@ -673,6 +792,19 @@ func (s *Server) assistantSituationPrompt(ctx context.Context) string {
 					taskID = strconv.FormatInt(*finding.TaskID, 10)
 				}
 				fmt.Fprintf(&b, "- #%d 任务 %s [%s/%s] %s\n", finding.ID, taskID, finding.Severity, finding.Status, name)
+			}
+		}
+		if servers, err := s.m.pg.ListMCP(); err == nil {
+			b.WriteString("MCP 服务器：\n")
+			if len(servers) == 0 {
+				b.WriteString("- 无\n")
+			}
+			for _, srv := range servers {
+				state := "停用"
+				if srv.Enabled {
+					state = "启用"
+				}
+				fmt.Fprintf(&b, "- #%d %s [%s] %s 已缓存工具 %d 个\n", srv.ID, srv.Name, srv.Transport, state, len(srv.Tools))
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"log"
 	"math/big"
@@ -224,6 +225,14 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			return
 		}
 		tok := extractToken(r)
+		if strings.HasPrefix(p, "/api/internal/sandbox-egress/") {
+			if expected := sandboxInternalToken(); expected != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1 {
+				h.ServeHTTP(w, r)
+				return
+			}
+			writeErr(w, 401, "未授权")
+			return
+		}
 		if tok == "" {
 			writeErr(w, 401, "未授权")
 			return

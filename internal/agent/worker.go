@@ -213,9 +213,17 @@ func proxyEnv(proxyAddr, caCert string) []string {
 		"HTTP_PROXY=" + proxyAddr, "HTTPS_PROXY=" + proxyAddr,
 		"http_proxy=" + proxyAddr, "https_proxy=" + proxyAddr,
 		"ALL_PROXY=" + proxyAddr, "all_proxy=" + proxyAddr, // socks5 egress: curl reads only this
+		// Clear any inherited bypass list: otherwise NO_PROXY could silently route
+		// target traffic direct and bypass the recording proxy.
+		"NO_PROXY=", "no_proxy=",
+		"SISRC_RECORD_PROXY=" + proxyAddr,
 		"NODE_USE_ENV_PROXY=1", // Node 24+: honor HTTP(S)_PROXY in built-in fetch/http
 	}
+	if shim := ensureProxyShim(); shim != "" {
+		env = append(env, "BASH_ENV="+shim)
+	}
 	if caCert != "" {
+		env = append(env, "SISRC_RECORD_CA="+caCert)
 		env = append(env,
 			"SSL_CERT_FILE="+caCert,
 			"CURL_CA_BUNDLE="+caCert,
@@ -225,6 +233,15 @@ func proxyEnv(proxyAddr, caCert string) []string {
 		)
 	}
 	return env
+}
+
+// recordingProxyRule is appended to every agent's system prompt while traffic
+// capture is on, so the model never intentionally bypasses the recording proxy.
+func recordingProxyRule(proxyAddr, caCert string) string {
+	if proxyAddr == "" || caCert == "" {
+		return ""
+	}
+	return "\n\n**流量必须经记录代理**：当前处于执行代理采集状态，所有目标 HTTP(S) 请求都必须经记录代理 " + proxyAddr + " 发出（环境已注入 HTTP_PROXY/HTTPS_PROXY 与 CA 证书，curl/wget/python 默认生效）。禁止使用 `--noproxy '*'`、`--proxy ''`、`unset HTTP_PROXY`、`NO_PROXY=*` 等绕过记录代理的直连方式，也不要用 `/usr/bin/curl` 等绕过 shell 包装器。若经代理访问某端口失败，先确认 http/https 协议是否用错后重试，不要改用直连；确需直连才能连通时，把请求/响应摘要写入事实并注明未经记录代理，流量记录中不会出现该直连请求。"
 }
 
 // workerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the worker system
@@ -302,7 +319,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + skillUseGuidance + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return body + skillUseGuidance + workerTrafficBlock(caCert != "") + recordingProxyRule(proxyAddr, caCert) + workerArtifactSpec(runDir)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -385,6 +402,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		runProxyAddr = scopedEgress.URL()
 	}
 	tsx := NewToolSet(ts, name)
+	runScenario := ScenarioFrom(ctx)
+	tsx.SetScenario(runScenario)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
 	approvedServices := approvedTaskServiceProfiles(intent)
@@ -401,19 +420,22 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
 		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
 	})
+	containerCtx, closeContainerSandbox := WithContainerSandboxRun(ctx, taskID, intent.ID)
+	ctx = containerCtx
+	defer closeContainerSandbox()
 	// Run the WAF preflight before the model chooses its first network action. The
 	// result is emitted through the ordinary activity path, so Engine applies the
 	// same low-noise and pause policy as it does for a later tool observation.
 	if tsx.preflightWAFW00F(ctx, intent, emit) && scopedEgress != nil {
 		scopedEgress.EnableWAFNoiseReduction()
 	}
-	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
+	// base = built-in worker tools（按场景裁剪） ∪ host tools (traffic) ∪ default tools（按场景选择）;
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
-	base := append(tsx.WorkerTools(), w.extraTools...)
-	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
-	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
-	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	base := append(tsx.DropScenarioTools(tsx.WorkerTools()), w.extraTools...)
+	// 非 audit 场景刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
+	// 收敛工具面、减少低价值调用；audit 场景保留完整文件检索与批量编辑工具。
+	base = append(base, workerDefaultTools(runScenario)...)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -431,7 +453,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir)
 	if networkRestricted {
-		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
+		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。WAF 绕过载荷与手法一律须经人工审批（拦截规则会挂起等待操作员批准）；未获批准或审批被拒绝时必须停止，不得改用其他写法继续尝试。"
 		if len(approvedServices) == 0 {
 			sysBody += "域名 Web 测试按域名 Host/SNI 发起。"
 		} else {
