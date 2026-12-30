@@ -344,7 +344,6 @@ func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
 	defer withZeroRetryBackoff()()
 	tests := []string{
 		"openai: status 429: rate limit exceeded",
-		"openai: status 401: invalid api key",
 		"openai: status 500: internal server error",
 		"dial tcp: network is unreachable",
 	}
@@ -367,6 +366,47 @@ func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
 			}
 			if exhausted != 0 {
 				t.Fatalf("ordinary error changed failover state %d times", exhausted)
+			}
+		})
+	}
+}
+
+// TestTaskLLMStreamSwitchesForUnusableProfile covers the second failure class:
+// a provider that refuses to authenticate (401/403). The credential belongs to
+// that profile alone, so the chain must advance to the next profile instead of
+// retrying the same dead key forever. Only when the whole chain is unusable
+// does the task stop with an actionable message — see llmFailureKind.
+func TestTaskLLMStreamSwitchesForUnusableProfile(t *testing.T) {
+	// Not parallel: overrides the package-level backoff so the retryable cases
+	// don't sleep. Serial tests never overlap the parallel batch, so this is safe.
+	defer withZeroRetryBackoff()()
+	tests := []string{
+		"openai: status 401: invalid api key",
+		"openai: status 403: forbidden",
+	}
+	for _, message := range tests {
+		t.Run(message, func(t *testing.T) {
+			provider := &scriptedLLMProvider{err: errors.New(message)}
+			exhausted := 0
+			hooks := taskLLMStreamHooks{
+				current: func() (taskLLMSelection, error) {
+					return taskLLMSelection{profileID: 11, provider: provider}, nil
+				},
+				exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+					exhausted++
+					// No further profile: the chain is now exhausted.
+					return db.TaskLLMTransition{Advanced: true, ChainExhausted: true}, nil
+				},
+			}
+			_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+			if err == nil {
+				t.Fatal("expected an error after the chain was exhausted")
+			}
+			if exhausted != 1 {
+				t.Fatalf("unusable profile changed failover state %d times, want 1", exhausted)
+			}
+			if !isTaskLLMChainExhausted(err) {
+				t.Fatalf("error=%v, want the chain-exhausted marker", err)
 			}
 		})
 	}

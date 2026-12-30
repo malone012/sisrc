@@ -39,8 +39,11 @@ func (s *Server) pauseTaskForLLM(t *Task, errorKind string) bool {
 	s.engine.Pause(t.ID, agent.AbortLLMUnavailable)
 	s.cancelTaskChat(t.ID, agent.AbortChatLLMUnavailable)
 	summary := "LLM 请求超时，任务已自动暂停。请检查服务可用性或网络后继续。"
-	if errorKind == "quota_exhausted" {
+	switch errorKind {
+	case "quota_exhausted":
 		summary = "LLM 已无可用额度，任务已自动暂停；补充额度或调整配置后继续。"
+	case "llm_unavailable":
+		summary = "LLM 配置链全部不可用（认证失败或服务拒绝），任务已自动暂停；请检查 API Key、模型地址或切换到可用的配置后继续。"
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: summary})
 	s.goBackground(s.reconcileConcurrency)

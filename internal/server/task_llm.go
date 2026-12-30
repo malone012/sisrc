@@ -114,6 +114,49 @@ func isQuotaExhaustedError(err error) bool {
 	return err != nil && agent.IsQuotaExhaustedMessage(err.Error())
 }
 
+// isLLMUnavailableError reports a provider failure that will not recover by
+// retrying the same profile: the credentials are rejected (401/403) or the
+// provider refuses to serve the request for a non-transient reason.
+//
+// Such a failure must still advance the task's profile chain — otherwise the
+// chain keeps retrying the same dead profile forever and the task spins in
+// "running" without ever progressing or telling the operator why. It is kept
+// separate from isQuotaExhaustedError because the two mean different things to
+// the user: a quota error says "top up", an auth error says "fix the key".
+func isLLMUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	// "unauthorized", "forbidden", "invalid api key", "authentication"…
+	for _, marker := range []string{
+		"status 401", "status 403", "unauthorized", "forbidden",
+		"invalid_api_key", "invalid api key", "incorrect api key",
+		"authentication_error", "permission denied", "unauthenticated",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// llmFailureKind classifies a provider failure into the pause reason the
+// operator sees. "quota_exhausted" and "llm_unavailable" both stop the task,
+// but they carry different remediation advice.
+func llmFailureKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case isQuotaExhaustedError(err):
+		return "quota_exhausted"
+	case isLLMUnavailableError(err):
+		return "llm_unavailable"
+	default:
+		return ""
+	}
+}
+
 type taskLLMSelection struct {
 	task      *Task
 	profileID int64
@@ -297,11 +340,13 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		}
 		// profileID=0 表示 agent 绑定或全局 fallback。它没有可切换的任务链，
 		// 但明确额度耗尽仍应暂停整项任务，不能伪装成普通 model_error 继续消耗重试。
-		if selection.profileID == 0 && isQuotaExhaustedError(callErr) {
-			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, pauseKind: "quota_exhausted", cause: callErr}
+		if selection.profileID == 0 {
+			if kind := llmFailureKind(callErr); kind != "" {
+				return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, pauseKind: kind, cause: callErr}
+			}
 		}
 		// 非额度错误透传，不改任务 failover 状态。
-		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
+		if selection.profileID == 0 || llmFailureKind(callErr) == "" {
 			if ctx.Err() == nil && isTaskLLMRequestTimeout(callErr) {
 				return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, pauseKind: "request_timeout", cause: callErr}
 			}
@@ -385,11 +430,13 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// profileID=0 means the explicit chain was cleared while this stable task
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
-			if selection.profileID == 0 && isQuotaExhaustedError(streamErr) {
-				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, pauseKind: "quota_exhausted", cause: streamErr})
-				return
+			if selection.profileID == 0 {
+				if kind := llmFailureKind(streamErr); kind != "" {
+					yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, pauseKind: kind, cause: streamErr})
+					return
+				}
 			}
-			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
+			if selection.profileID == 0 || llmFailureKind(streamErr) == "" {
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return

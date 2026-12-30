@@ -80,7 +80,7 @@ mkdir -p "$root_dir/dist/$arch"
 if command -v go >/dev/null 2>&1; then
   ( cd "$root_dir" && \
     GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -tags embedui -trimpath -buildvcs=false \
-      -ldflags="-s -w -buildid= -X main.version=0.0.3" -o "dist/$arch/sisrc" ./cmd/sisrc && \
+      -ldflags="-s -w -buildid= -X main.version=0.0.4" -o "dist/$arch/sisrc" ./cmd/sisrc && \
     GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
       -ldflags="-s -w -buildid=" -o "dist/$arch/sisrc-sandbox" ./cmd/sisrc-sandbox )
 else

@@ -309,8 +309,11 @@ func (d *DB) PauseTaskForLLM(ctx context.Context, taskID int64, errorKind string
 	}
 
 	summary := "LLM 请求超时，任务已暂停。请检查服务可用性或网络后继续任务。"
-	if errorKind == "quota_exhausted" {
+	switch errorKind {
+	case "quota_exhausted":
 		summary = "任务 LLM 已无可用额度，任务已暂停；补充额度或调整配置后可继续任务。"
+	case "llm_unavailable":
+		summary = "任务 LLM 配置链全部不可用（认证失败或服务拒绝），任务已暂停；请检查 API Key、模型地址或切换到可用配置后继续任务。"
 	}
 	RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, notify.Snapshot{
 		Kind:         notify.EventTaskLLMError,

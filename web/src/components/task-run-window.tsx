@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { CircleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -106,6 +107,27 @@ function formatTime(value?: string, timeZone?: string) {
     if (error instanceof RangeError) return value;
     throw error;
   }
+}
+
+/**
+ * TaskLLMChainStatus surfaces the "the task's model chain is unusable" state in
+ * the task list. When every configured LLM profile is unusable — quota
+ * exhausted, credentials rejected, or the endpoint refusing the request — the
+ * task cannot make progress, so the operator has to see it without opening the
+ * task detail page.
+ */
+export function TaskLLMChainStatus({ task }: { task: Task }) {
+  if (task.llm_failover_state !== "chain_exhausted") return null;
+  const reason = task.llm_failover_reason?.trim();
+  return (
+    <div className="space-y-0.5 text-xs text-destructive" title={reason}>
+      <div className="flex items-center gap-1">
+        <CircleAlertIcon className="size-3.5 shrink-0" />
+        <span>模型配置链已不可用，任务已停止</span>
+      </div>
+      {reason && <div className="text-muted-foreground line-clamp-2 break-all">{reason}</div>}
+    </div>
+  );
 }
 
 export function TaskRunWindowStatus({ task }: { task: Task }) {

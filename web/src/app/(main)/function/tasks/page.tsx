@@ -22,6 +22,7 @@ import {
   ArrowUpDownIcon,
   ArrowUpIcon,
   ChevronRightIcon,
+  CircleAlertIcon,
   EyeIcon,
   FolderInputIcon,
   GripVerticalIcon,
@@ -48,7 +49,7 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
-import { defaultRunWindow, TaskRunWindowFields, TaskRunWindowStatus } from "@/components/task-run-window";
+import { defaultRunWindow, TaskLLMChainStatus, TaskRunWindowFields, TaskRunWindowStatus } from "@/components/task-run-window";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
   AlertDialog,
@@ -1238,6 +1239,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell>
         {task.run_window_status !== "pausing" && <StatusBadge domain="task" value={task.status} dot />}
+        <TaskLLMChainStatus task={task} />
         <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
